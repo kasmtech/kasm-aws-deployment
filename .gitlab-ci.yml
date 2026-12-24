@@ -6,6 +6,9 @@
 #                   (this repo is published publicly)
 #   publish       — publish to the GitLab Terraform Module Registry on bare semver
 #                   tags (1.2.3, 1.2.3-1); tags with a `v` prefix are NOT published.
+#   release       — changelog-check on merge requests; tag-release on main creates the
+#                   tag + GitLab release for each new CHANGELOG.md version. Each new tag
+#                   then gets its own tag pipeline, which publishes it.
 # ---------------------------------------------------------------------------
 
 stages:
@@ -62,16 +65,40 @@ boundary_check:
 publish_module:
   stage: publish
   image: alpine:latest
-  variables:
-    TERRAFORM_MODULE_NAME: kasm-aws-deployment
-    TERRAFORM_MODULE_SYSTEM: aws
   script:
-    - apk add --no-cache git curl
-    - TERRAFORM_MODULE_NAME=$(echo "${TERRAFORM_MODULE_NAME}" | tr " _" -)
-    - TERRAFORM_MODULE_VERSION="${CI_COMMIT_TAG}"
-    - git archive --format=tar.gz --output=/tmp/${TERRAFORM_MODULE_NAME}-${TERRAFORM_MODULE_SYSTEM}-${TERRAFORM_MODULE_VERSION}.tgz "${CI_COMMIT_SHA}"
-    - 'curl --fail-with-body --location --header "JOB-TOKEN: ${CI_JOB_TOKEN}"
-         --upload-file /tmp/${TERRAFORM_MODULE_NAME}-${TERRAFORM_MODULE_SYSTEM}-${TERRAFORM_MODULE_VERSION}.tgz
-         ${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/terraform/modules/${TERRAFORM_MODULE_NAME}/${TERRAFORM_MODULE_SYSTEM}/${TERRAFORM_MODULE_VERSION}/file'
+    - apk add --no-cache bash git curl
+    - ./ci_scripts/publish_module.sh "${CI_COMMIT_TAG}"
   rules:
     - if: $CI_COMMIT_TAG =~ /^[0-9]+\.[0-9]+\.[0-9]+/
+
+# --- Release automation ---
+# Releases are cut from main and driven by CHANGELOG.md: merging a new topmost
+# '## <version>' section creates the matching git tag + GitLab release. The tag's own
+# pipeline then runs publish_module. See README.md.
+
+changelog-check:
+  stage: validate
+  image: alpine:latest
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - CHANGELOG.md
+    - when: never
+  script:
+    - apk add --no-cache bash coreutils grep
+    - ./ci_scripts/changelog.sh --validate
+
+tag-release:
+  stage: publish
+  image: alpine:latest
+  # Serialize across pipelines so two quick merges can't race on tag creation
+  # (tag_release.sh also tolerates losing that race, via its 409 handling).
+  resource_group: tag-release
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
+      changes:
+        - CHANGELOG.md
+    - when: never
+  script:
+    - apk add --no-cache bash coreutils grep git curl
+    - ./ci_scripts/tag_release.sh

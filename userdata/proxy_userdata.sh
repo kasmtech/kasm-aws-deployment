@@ -18,6 +18,12 @@ KASM_STIG_OVERRIDE='${KASM_STIG_OVERRIDE}'
 ADDITIONAL_INSTALL_ARGS='${ADDITIONAL_PROXY_INSTALL_ARGS}'
 MANAGER_ADDRESS='${PUBLIC_LB_HOSTNAME}'
 REGION_PROXY_DOMAIN_NAME='${REGION_PROXY_DOMAIN_NAME}'
+SM_REGION='${SM_REGION}'
+SM_SYSTEM_CRED_ID='${SM_SYSTEM_CRED_ID}'
+
+# Kasm 1.20+ observability; all empty when disabled
+OTEL_ENABLED='${OTEL_ENABLED}'
+OTEL_COLLECTOR_HOSTNAME='${OTEL_COLLECTOR_HOSTNAME}'
 
 ##############################################################################
 # Static constants
@@ -144,6 +150,27 @@ if pgrep apt > /dev/null; then
 fi
 
 ##############################################################################
+# Credentials, read from Secrets Manager with the instance role
+##############################################################################
+# Retries cover IAM propagation on first boot
+sm_get() {
+    local attempt
+    for attempt in 1 2 3 4 5; do
+        if aws secretsmanager get-secret-value --region "$${SM_REGION}" --secret-id "$1" --query SecretString --output text; then
+            return 0
+        fi
+        echo "Attempt $${attempt}/5 to read $${1} failed; retrying in $((attempt * 10)) seconds..." >&2
+        sleep $((attempt * 10))
+    done
+    echo "ERROR: could not read $${1} from Secrets Manager" >&2
+    return 1
+}
+
+SYSTEM_CREDS="$(sm_get "$${SM_SYSTEM_CRED_ID}")"
+OTEL_TOKEN="$(jq -r '.otel_token // empty' <<< "$${SYSTEM_CREDS}")"
+unset SYSTEM_CREDS
+
+##############################################################################
 # Kasm install prep
 ##############################################################################
 SCRIPT_PATH=$(mktemp -d)
@@ -210,10 +237,17 @@ while ! curl -k "https://$${MANAGER_ADDRESS}/api/__healthcheck" 2>/dev/null | gr
     sleep 5
 done
 
+# Kasm 1.20+: this role's OTel collector forwards to the webapps' central collector (TCP 4317)
+OTEL_ARGS=()
+if [[ "$${OTEL_ENABLED,,}" = 'true' ]]; then
+    OTEL_ARGS+=("--otel-token" "$${OTEL_TOKEN}" "--otel-collector-hostname" "$${OTEL_COLLECTOR_HOSTNAME}")
+fi
+
 bash "$${KASM_DOWNLOAD_FOLDER}/kasm_release/install.sh" \
     -S "$${ROLE}" -e -H \
     -p "$${REGION_PROXY_DOMAIN_NAME}" \
     -n "$${MANAGER_ADDRESS}" \
+    "$${OTEL_ARGS[@]}" \
     "$${ADDITIONAL_INSTALL_ARGS}"
 
 echo "resolver 127.0.0.11 valid=10s ipv6=off" > /opt/kasm/current/conf/nginx/resolver.conf

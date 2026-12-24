@@ -49,7 +49,7 @@ variable "customer_name" {
   type        = string
 
   validation {
-    condition     = can(regex("^[a-zA-Z0-9.-_ ]{1,256}?", var.customer_name))
+    condition     = can(regex("^[a-zA-Z0-9._ -]{1,256}$", var.customer_name))
     error_message = "The customer_name variable can only consist of a maximum of 256 characters including letters, numbers, dash (-), underscore (_), period (.), and space ( )."
   }
 }
@@ -83,6 +83,17 @@ variable "secondary_regions" {
   validation {
     condition     = alltrue([for region in var.secondary_regions : can(regex("^([a-z]{2}-[a-z]{4,}-[\\d]{1})$", region))])
     error_message = "The aws_region must be a valid Amazon Web Services (AWS) Region name, e.g. us-east-1"
+  }
+}
+
+variable "zones_per_region" {
+  description = "Kasm zones per region, keyed by region; unlisted regions get one zone"
+  type        = map(number)
+  default     = {}
+
+  validation {
+    condition     = alltrue([for zones in values(var.zones_per_region) : zones >= 1 && floor(zones) == zones])
+    error_message = "zones_per_region values must be whole numbers of 1 or more."
   }
 }
 
@@ -121,6 +132,29 @@ variable "compute_excluded_regions" {
 
 variable "create_route53_zone" {
   description = "Whether or not to create a public route53 zone"
+  type        = bool
+  default     = true
+}
+
+variable "route53_query_logging_enabled" {
+  description = "Send DNS query logs for the Kasm public zone to CloudWatch Logs (only when create_route53_zone = true)"
+  type        = bool
+  default     = true
+}
+
+variable "route53_query_log_retention_days" {
+  description = "Days to keep the DNS query logs (0 = never expire)"
+  type        = number
+  default     = 7
+
+  validation {
+    condition     = contains([0, 1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653], var.route53_query_log_retention_days)
+    error_message = "route53_query_log_retention_days must be a retention period CloudWatch Logs supports."
+  }
+}
+
+variable "create_route53_query_log_resource_policy" {
+  description = "Create the CloudWatch Logs resource policy that lets Route53 write query logs; set false when the DNS account already has one covering /aws/route53/*"
   type        = bool
   default     = true
 }
@@ -205,14 +239,26 @@ variable "ssh_key" {
 }
 
 variable "public_ssh_ingress_ips" {
-  description = "SSH ingress for the Bastion host"
+  description = "CIDRs allowed to SSH to the bastion host"
   type        = list(string)
-  default     = ["0.0.0.0/0"]
+  default     = []
 
   validation {
     condition     = alltrue([for subnet in var.public_ssh_ingress_ips : can(cidrhost(subnet, 0))])
-    error_message = "One of the public_ssh_ingress_ips values in invalid. This variable should be a list of valid Subnet CIDRs. Default is [0.0.0.0/0]."
+    error_message = "The public_ssh_ingress_ips must be a list of valid CIDRs."
   }
+}
+
+variable "deploy_bastion" {
+  description = "Deploy a bastion host in the primary region"
+  type        = bool
+  default     = false
+}
+
+variable "bastion_instance_type" {
+  description = "Bastion instance type"
+  type        = string
+  default     = "t3.medium"
 }
 
 variable "public_web_access_ips" {
@@ -239,13 +285,35 @@ variable "lb_zone_config_file" {
 }
 
 variable "public_lb_ssl_policy" {
-  description = "TLS security policy for the public ALB HTTPS listeners"
+  description = "TLS security policy of every ALB HTTPS listener, public and private"
   type        = string
-  default     = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  default     = "ELBSecurityPolicy-TLS13-1-3-PQ-2025-09"
 
   validation {
     condition     = can(regex("^ELBSecurityPolicy-", var.public_lb_ssl_policy))
     error_message = "public_lb_ssl_policy must be an AWS ELB security policy name (ELBSecurityPolicy-*)."
+  }
+}
+
+variable "certificate_key_algorithm" {
+  description = "Key algorithm of the ACM certificates the module requests. ECDSA P-384 by default; a deployed certificate keeps its key until it is replaced"
+  type        = string
+  default     = "EC_secp384r1"
+
+  validation {
+    condition     = contains(["RSA_2048", "EC_prime256v1", "EC_secp384r1"], var.certificate_key_algorithm)
+    error_message = "certificate_key_algorithm must be one ACM can issue: RSA_2048, EC_prime256v1 or EC_secp384r1."
+  }
+}
+
+variable "certificate_arns" {
+  description = "Existing ACM certificate ARNs keyed by region; regions not listed get a new certificate"
+  type        = map(string)
+  default     = {}
+
+  validation {
+    condition     = alltrue([for arn in values(var.certificate_arns) : can(regex("^arn:aws[a-z-]*:acm:", arn))])
+    error_message = "certificate_arns values must be ACM certificate ARNs."
   }
 }
 
@@ -374,15 +442,27 @@ variable "managed_by" {
 }
 
 variable "generate_db_preseed" {
-  description = "Generate a custom `default_properties.yaml` to create Site Admin and Workspace Admin groups and permissions"
+  description = "Seed the Kasm database with admin groups and users, API accounts, zones and agent autoscale configs, merged over the seed in the Kasm release"
   type        = bool
   default     = true
 }
 
 variable "upload_db_preseed" {
-  description = "Upload the generated default_properties.yaml to db_backup_bucket_name (key aws/<customer>/<kasm_version>-default_properties.yaml), where the DB reads it at first boot. Disable only when a wrapper uploads it instead."
+  description = "Upload the DB preseed overrides and merge script to db_backup_bucket_name (under aws/<customer>/), where the DB reads them at first boot. Disable only when a wrapper uploads them instead."
   type        = bool
   default     = true
+}
+
+variable "db_preseed_kms_key_arn" {
+  description = "KMS key that encrypts the uploaded DB preseed objects (SSE-KMS); null uses the account's aws/s3 key"
+  type        = string
+  default     = null
+}
+
+variable "disable_db_logging" {
+  description = "Set the log_retention global setting to 0 in the DB preseed"
+  type        = bool
+  default     = false
 }
 
 variable "generate_passwords" {
@@ -418,6 +498,16 @@ variable "s3_storage_provider" {
 variable "db_backup_bucket_name" {
   description = "Name of an existing S3 bucket for automated Kasm DB backups (and the rendered DB preseed when generate_db_preseed = true). The module grants the DB role access to it but does not create it."
   type        = string
+}
+
+variable "db_backup_bucket_region" {
+  description = "Region of db_backup_bucket_name. Required; there is no default."
+  type        = string
+
+  validation {
+    condition     = can(regex("^([a-z]{2}-[a-z]{4,}-[\\d]{1})$", var.db_backup_bucket_region))
+    error_message = "The db_backup_bucket_region must be a valid Amazon Web Services (AWS) Region name, e.g. us-east-1"
+  }
 }
 
 variable "s3_profile_bucket_base_name" {
@@ -731,8 +821,9 @@ variable "webapp_deployment_target" {
 #######################################
 
 variable "aws_to_kasm_zone_map" {
-  description = "AWS Region mapped to associated Kasm zone name"
+  description = "Kasm zone name per region or Local Zone, where it is not aws-<name>"
   type        = map(string)
+  default     = {}
 }
 
 #######################################
@@ -759,6 +850,108 @@ variable "kasm_version" {
   type        = string
   # Module-specific default, locked to the release tag; override per deployment via tfvars.
   default = "1.19.0"
+}
+
+variable "enable_kasm_otel" {
+  description = "Wire the Kasm 1.20 OpenTelemetry collectors on every role; null = automatic for kasm_version 1.20.0 and later"
+  type        = bool
+  default     = null
+}
+
+variable "otel_forward_endpoint" {
+  description = "Where the webapps' collector forwards telemetry: an OTLP/HTTP URL, \"local\" for an OTLP/HTTP receiver on the webapp itself (port 4318), or empty for none"
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.otel_forward_endpoint == "" || var.otel_forward_endpoint == "local" || can(regex("^https?://[^\\s\"'<>]+$", var.otel_forward_endpoint))
+    error_message = "otel_forward_endpoint must be empty, \"local\" or an http(s) URL."
+  }
+}
+
+variable "otel_forward_token" {
+  description = "Bearer token for otel_forward_endpoint"
+  type        = string
+  default     = ""
+  sensitive   = true
+
+  ## The Kasm installer refuses any other character
+  validation {
+    condition     = var.otel_forward_token == "" || can(regex("^[A-Za-z0-9][A-Za-z0-9_.-]*$", var.otel_forward_token))
+    error_message = "otel_forward_token takes letters, numbers, '_', '.' and '-' only, starting with a letter or number."
+  }
+}
+
+variable "kasm_otel_token" {
+  description = "Bearer token the OTel collectors use to reach the webapps' collector. No special characters"
+  type        = string
+  default     = ""
+  sensitive   = true
+
+  validation {
+    condition     = var.kasm_otel_token == "" ? true : can(regex("^[a-zA-Z0-9]{12,40}$", var.kasm_otel_token))
+    error_message = "The OTel token should be a string between 12 and 40 letters or numbers with no special characters."
+  }
+}
+
+variable "kasm_otel_db_monitor_password" {
+  description = "Password of the kasm_otel_monitor database role the collectors read PostgreSQL metrics with. No special characters"
+  type        = string
+  default     = ""
+  sensitive   = true
+
+  validation {
+    condition     = var.kasm_otel_db_monitor_password == "" ? true : can(regex("^[a-zA-Z0-9]{12,40}$", var.kasm_otel_db_monitor_password))
+    error_message = "The OTel DB monitor password should be a string between 12 and 40 letters or numbers with no special characters."
+  }
+}
+
+variable "deploy_clickhouse" {
+  description = "Deploy the Kasm 1.20 dedicated ClickHouse node and store telemetry in it"
+  type        = bool
+  default     = false
+}
+
+variable "clickhouse_instance_type" {
+  description = "The instance size for the ClickHouse instance"
+  type        = string
+  default     = "t3.2xlarge"
+}
+
+variable "clickhouse_block_volume_size" {
+  description = "The size of the ClickHouse data volume in GBs"
+  type        = number
+  default     = 150
+}
+
+variable "clickhouse_additional_install_arguments" {
+  description = "Additional arguments to send to the Kasm ClickHouse role for advanced installations"
+  type        = string
+  default     = ""
+}
+
+variable "kasm_clickhouse_password" {
+  description = "Password of the ClickHouse writer user the OTel collector exports with. No special characters"
+  type        = string
+  default     = ""
+  sensitive   = true
+
+  validation {
+    condition     = var.kasm_clickhouse_password == "" ? true : can(regex("^[a-zA-Z0-9]{12,40}$", var.kasm_clickhouse_password))
+    error_message = "The ClickHouse password should be a string between 12 and 40 letters or numbers with no special characters."
+  }
+}
+
+variable "kasm_clickhouse_reader_password" {
+  description = "Password of the read-only ClickHouse user the Kasm UI reads reports and logs with. No special characters"
+  type        = string
+  default     = ""
+  sensitive   = true
+
+  validation {
+    condition     = var.kasm_clickhouse_reader_password == "" ? true : can(regex("^[a-zA-Z0-9]{12,40}$", var.kasm_clickhouse_reader_password))
+    error_message = "The ClickHouse reader password should be a string between 12 and 40 letters or numbers with no special characters."
+  }
 }
 
 ##############################
@@ -864,20 +1057,26 @@ variable "image_type" {
 }
 
 variable "vm_instance_lookups" {
-  description = "Per-image-type AMI lookup filters (owner account id + name regex) for AWS AMI data sources."
-  type        = map(any)
+  description = "Per-image-type AMI lookup filters (owner account id + name regex, with a second regex for ARM instance types) for AWS AMI data sources."
+  type = map(object({
+    account_id      = string
+    image_regex     = string
+    arm_image_regex = optional(string)
+  }))
   default = {
     ubuntu = {
-      account_id  = "099720109477"
-      image_regex = "ubuntu-minimal/images/hvm-ssd.*/ubuntu-noble-24.04-amd64-minimal.*"
+      account_id      = "099720109477"
+      image_regex     = "ubuntu-minimal/images/hvm-ssd.*/ubuntu-noble-24.04-amd64-minimal.*"
+      arm_image_regex = "ubuntu-minimal/images/hvm-ssd.*/ubuntu-noble-24.04-arm64-minimal.*"
     }
     al2 = {
-      account_id  = "amazon"
-      image_regex = "al2023-ami-2023.*-x86_64"
+      account_id      = "amazon"
+      image_regex     = "al2023-ami-2023.*-x86_64"
+      arm_image_regex = "al2023-ami-2023.*-arm64"
     }
     windows = {
       account_id  = "801119661308"
-      image_regex = "Windows_Server-2019-English-Full-Base.*"
+      image_regex = "^Windows_Server-2025-English-Full-Base-"
     }
   }
 }
@@ -891,7 +1090,54 @@ variable "vm_instance_lookups" {
 variable "agent_instance_type" {
   description = "The instance type to use for agents"
   type        = string
-  default     = "t3.medium"
+  default     = "t3.large"
+}
+
+variable "agent_max_instances" {
+  description = "Maximum number of agents Kasm launches per zone"
+  type        = number
+  default     = 10
+}
+
+variable "agent_volume_size" {
+  description = "Root volume size in GB of the agents Kasm launches"
+  type        = number
+  default     = 150
+}
+
+variable "agent_cores_override" {
+  description = "CPU cores Kasm counts per agent; null uses the instance type's vCPUs"
+  type        = number
+  default     = null
+}
+
+variable "agent_memory_override_gb" {
+  description = "Memory in GB Kasm counts per agent; null uses the instance type's memory"
+  type        = number
+  default     = null
+}
+
+variable "agent_standby_cores" {
+  description = "Spare CPU cores Kasm keeps ready in each zone"
+  type        = number
+  default     = 4
+}
+
+variable "agent_standby_memory_mb" {
+  description = "Spare memory in MB Kasm keeps ready in each zone"
+  type        = number
+  default     = 8192
+}
+
+variable "agent_type" {
+  description = "Subnet type Kasm launches agents into: public or private"
+  type        = string
+  default     = "public"
+
+  validation {
+    condition     = contains(["private", "public"], var.agent_type)
+    error_message = "agent_type must be public or private."
+  }
 }
 
 variable "agent_additional_install_arguments" {
@@ -962,7 +1208,25 @@ variable "deploy_cpx" {
 variable "cpx_instance_type" {
   description = ""
   type        = string
-  default     = "t3.medium"
+  default     = "t3.large"
+}
+
+variable "cpx_min_size" {
+  description = "Minimum and initial number of CPX instances per zone"
+  type        = number
+  default     = 1
+}
+
+variable "cpx_max_size" {
+  description = "Maximum number of CPX instances per zone"
+  type        = number
+  default     = 3
+}
+
+variable "cpx_volume_size" {
+  description = "Root volume size of CPX instances in GBs"
+  type        = number
+  default     = 80
 }
 
 variable "cpx_additional_install_arguments" {
@@ -991,7 +1255,7 @@ variable "db_block_volume_size" {
 variable "db_instance_type" {
   description = "The instance size for the DB instance"
   type        = string
-  default     = "t3.medium"
+  default     = "t3.large"
 }
 
 variable "number_of_allowed_db_connections" {
@@ -1020,7 +1284,25 @@ variable "database_additional_install_arguments" {
 variable "proxy_instance_type" {
   description = ""
   type        = string
-  default     = "t3.medium"
+  default     = "t3.large"
+}
+
+variable "proxy_min_size" {
+  description = "Minimum and initial number of proxies per secondary region"
+  type        = number
+  default     = 2
+}
+
+variable "proxy_max_size" {
+  description = "Maximum number of proxies per secondary region"
+  type        = number
+  default     = 5
+}
+
+variable "proxy_volume_size" {
+  description = "Root volume size of proxy instances in GBs"
+  type        = number
+  default     = 80
 }
 
 variable "proxy_additional_install_arguments" {
@@ -1044,6 +1326,24 @@ variable "webapp_instance_type" {
   description = "Instance type for the webapp (Kasm API / manager) autoscaling groups"
   type        = string
   default     = "t8i.medium"
+}
+
+variable "webapp_min_size" {
+  description = "Minimum and initial number of webapps per zone"
+  type        = number
+  default     = 2
+}
+
+variable "webapp_max_size" {
+  description = "Maximum number of webapps per zone"
+  type        = number
+  default     = 5
+}
+
+variable "webapp_volume_size" {
+  description = "Root volume size of webapp instances in GBs"
+  type        = number
+  default     = 80
 }
 
 variable "webapp_additional_install_arguments" {
@@ -1123,12 +1423,133 @@ variable "deploy_waf" {
 }
 
 variable "waf_bypass_ips" {
-  description = "List of Public IPs to allow WAF bypass for Kasm administrative access."
+  description = "Source CIDRs that skip the managed WAF rule groups, the admin-path restriction and maintenance mode"
   type        = list(string)
 
   validation {
     condition     = alltrue([for subnet in var.waf_bypass_ips : can(cidrhost(subnet, 0))])
     error_message = "One of the waf_bypass_ips values in invalid. This variable should be a list of valid Subnet CIDRs."
+  }
+}
+
+variable "waf_default_action" {
+  description = "What the managed WAF rule groups do with a match: deny blocks it, inspect only counts it"
+  type        = string
+  default     = "inspect"
+
+  validation {
+    condition     = contains(["deny", "inspect"], var.waf_default_action)
+    error_message = "waf_default_action must be deny or inspect."
+  }
+}
+
+variable "enable_waf_rate_limiting" {
+  description = "Rate limit logins and API requests per source address at the WAF"
+  type        = bool
+  default     = true
+}
+
+variable "restrict_admin_access" {
+  description = "Answer 401 on paths containing admin or public to everyone not in waf_bypass_ips"
+  type        = bool
+  default     = false
+}
+
+variable "kasm_maintenance_mode" {
+  description = "Send everyone not in waf_bypass_ips to maintenance_url"
+  type        = bool
+  default     = false
+}
+
+variable "maintenance_url" {
+  description = "Where maintenance mode sends users"
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = !var.kasm_maintenance_mode || can(regex("^https?://[^\\s\"'<>]+$", var.maintenance_url))
+    error_message = "kasm_maintenance_mode needs maintenance_url set to an http(s) URL."
+  }
+}
+
+variable "enable_waf_logging" {
+  description = "Send WAF request logs to a CloudWatch log group in each region"
+  type        = bool
+  default     = true
+}
+
+variable "waf_log_retention_days" {
+  description = "Days to keep the WAF request logs"
+  type        = number
+  default     = 30
+
+  validation {
+    condition     = contains([1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653], var.waf_log_retention_days)
+    error_message = "waf_log_retention_days must be a retention period CloudWatch Logs supports."
+  }
+}
+
+variable "waf_ip_block_lists" {
+  description = "IPv4 CIDRs the WAF blocks, grouped under any names"
+  type        = map(list(string))
+  default     = {}
+}
+
+variable "waf_extra_rule_group_arns" {
+  description = "Rule groups added to a region's web ACL: region => name => ARN, evaluated in name order"
+  type        = map(map(string))
+  default     = {}
+
+  validation {
+    condition     = alltrue(flatten([for groups in values(var.waf_extra_rule_group_arns) : [for name in keys(groups) : can(regex("^[A-Za-z0-9_-]{1,64}$", name))]]))
+    error_message = "waf_extra_rule_group_arns names take letters, numbers, hyphens and underscores."
+  }
+}
+
+variable "waf_global_ip_block_list_name" {
+  description = "Name of an existing IPv4 WAF IP set in every region with a web ACL; its sources are denied ahead of every other rule. null adds no such rule"
+  type        = string
+  default     = null
+}
+
+variable "waf_global_ip_allow_list_name" {
+  description = "Name of an existing IPv4 WAF IP set in every region with a web ACL; its sources skip the operator block lists, admin paths and maintenance mode. null exempts nobody"
+  type        = string
+  default     = null
+}
+
+variable "enable_lb_access_logs" {
+  description = "Write ALB access logs to an S3 bucket in each region"
+  type        = bool
+  default     = false
+}
+
+variable "access_log_retention_in_days" {
+  description = "Days to keep the ALB access logs"
+  type        = number
+  default     = 30
+
+  validation {
+    condition     = var.access_log_retention_in_days >= 1
+    error_message = "access_log_retention_in_days must be at least 1."
+  }
+}
+
+variable "enable_vpc_flow_logs" {
+  description = "Write VPC flow logs to a CloudWatch log group in each region"
+  type        = bool
+  default     = false
+}
+
+variable "vpc_flow_log_retention_in_days" {
+  description = "Days to keep the VPC flow logs"
+  type        = number
+  default     = 30
+  nullable    = false
+
+  validation {
+    condition     = contains([30, 60, 90, 120, 150, 180], var.vpc_flow_log_retention_in_days)
+    error_message = "vpc_flow_log_retention_in_days must be 30, 60, 90, 120, 150 or 180."
   }
 }
 
@@ -1144,7 +1565,7 @@ variable "userdata_dir" {
 }
 
 variable "agent_userdata_file" {
-  description = "Path under ./userdata/ for the autoscale agent userdata template."
+  description = "Path under ./userdata/ for the autoscale agent userdata template; comment and blank lines are dropped when it is rendered."
   type        = string
   default     = "autoscale_agent_userdata.sh"
 }
@@ -1165,6 +1586,12 @@ variable "db_userdata_file" {
   description = "Path under ./userdata/ for the database userdata template."
   type        = string
   default     = "database_userdata.sh"
+}
+
+variable "clickhouse_userdata_file" {
+  description = "Path under ./userdata/ for the ClickHouse userdata template."
+  type        = string
+  default     = "clickhouse_userdata.sh"
 }
 
 variable "db_init_userdata_file" {
@@ -1196,17 +1623,6 @@ variable "windows_userdata_file" {
 ##   Preseed / OTP                   ##
 ##                                   ##
 #######################################
-
-variable "alembic_version" {
-  description = "The Alembic version of the database schema to use for this configuration. Must match the Kasm version being installed."
-  type        = string
-  default     = "e3900d8a4fee"
-
-  validation {
-    condition     = can(regex("^[a-z0-9]{12}$", var.alembic_version))
-    error_message = "The alembic_version variable must be a 12-character string of lower-case letters and numbers matching the target Kasm version."
-  }
-}
 
 variable "api_preseeds" {
   description = "Kasm API accounts to seed into default_properties.yaml, keyed by a stable name. A password is generated per entry. Empty by default."

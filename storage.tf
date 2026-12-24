@@ -1,14 +1,13 @@
 locals {
-  # TEMPORARILY uses empty maps during import phase - restore after subnets/SGs are imported
-  # nfs_mount_target_settings = {
-  #   for region in local.all_regions : region => {
-  #     for subnet in local.public_agent_subnet_ids[region] : subnet => {
-  #       subnet_id          = subnet
-  #       security_group_ids = [module.vpc[region].security_group_ids["nfs-security-group"]]
-  #     }
-  #   }
-  # }
-  nfs_mount_target_settings   = { for region in local.all_regions : region => {} }
+  ## One EFS mount target per AZ, in the public agent subnets
+  nfs_mount_target_settings = {
+    for region in local.all_regions : region => {
+      for index, subnet in local.public_agent_subnet_ids[region] : "az${index + 1}" => {
+        subnet_id          = subnet
+        security_group_ids = [module.vpc[region].security_group_ids["nfs-security-group"]]
+      }
+    }
+  }
   s3_profile_bucket_base_name = var.s3_profile_bucket_base_name != "" ? var.s3_profile_bucket_base_name : "${local.standard_customer_name}-${var.primary_region}"
   s3_profile_policy_name      = var.aws_s3_persistent_profile_policy_name != "" ? "${var.primary_region}-${var.aws_s3_persistent_profile_policy_name}" : "${local.standard_customer_name}-${var.primary_region}-s3-profile-policy"
   s3_profile_policy = var.s3_persistent_profiles ? jsonencode({
@@ -41,7 +40,7 @@ locals {
   s3_provider_bucket_name      = local.s3_provider_bucket_arn == "" ? "" : element(split(":", local.s3_provider_bucket_arn), length(local.s3_provider_bucket_arn))
   s3_profile_bucket_arn        = var.s3_persistent_profiles ? module.s3_persistent_profile[0].bucket_arn : ""
   s3_profile_bucket_name       = local.s3_profile_bucket_arn == "" ? "" : element(split(":", local.s3_profile_bucket_arn), length(local.s3_profile_bucket_arn))
-  s3_provider_policy_name      = var.aws_s3_persistent_profile_policy_name != "" ? "${var.primary_region}-${var.aws_s3_storage_provider_policy_name}" : "${local.standard_customer_name}-${var.primary_region}-s3-storage-provider"
+  s3_provider_policy_name      = var.aws_s3_storage_provider_policy_name != "" ? "${var.primary_region}-${var.aws_s3_storage_provider_policy_name}" : "${local.standard_customer_name}-${var.primary_region}-s3-storage-provider"
   s3_provider_policy = var.s3_storage_provider ? jsonencode({
     Version = "2012-10-17"
     Statement = [
@@ -107,7 +106,7 @@ module "s3_persistent_profile" {
 module "s3_profile_policy" {
   source  = "terraform-aws-modules/iam/aws//modules/iam-policy"
   version = "~> 5.0"
-  count   = var.s3_storage_provider ? 1 : 0
+  count   = var.s3_persistent_profiles ? 1 : 0
 
   name   = local.s3_profile_policy_name
   policy = local.s3_profile_policy
@@ -120,9 +119,9 @@ module "s3_profile_policy" {
 ## Update IAM policy attachment
 module "s3_profile_attachment" {
   source = "./modules/iam_policy_attach"
-  count  = var.s3_storage_provider ? 1 : 0
+  count  = var.s3_persistent_profiles ? 1 : 0
 
-  group_name = var.s3_storage_provider ? module.iam_groups["${local.standard_customer_name}-group"].group_name : null
+  group_name = var.s3_persistent_profiles ? module.iam_groups["${local.standard_customer_name}-group"].group_name : null
   policy_arn = module.s3_profile_policy[0].arn
 
   providers = {

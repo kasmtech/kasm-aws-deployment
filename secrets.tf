@@ -21,7 +21,11 @@ locals {
     var.generate_db_preseed && var.kasm_siteadmin_password == "" ? "siteadmin" : "",
     var.generate_db_preseed && var.kasm_workspaceadmin_password == "" ? "workspaceadmin" : "",
     var.generate_db_preseed && var.kasm_system_password == "" ? "system" : "",
-    var.enable_enhanced_db_monitoring && var.kasm_db_o11y_password == "" ? "db_o11y" : ""
+    var.enable_enhanced_db_monitoring && var.kasm_db_o11y_password == "" ? "db_o11y" : "",
+    local.kasm_otel_enabled && var.kasm_otel_token == "" ? "otel_token" : "",
+    local.kasm_otel_enabled && var.kasm_otel_db_monitor_password == "" ? "otel_db_monitor" : "",
+    var.deploy_clickhouse && var.kasm_clickhouse_password == "" ? "clickhouse" : "",
+    var.deploy_clickhouse && var.kasm_clickhouse_reader_password == "" ? "clickhouse_reader" : ""
   ]) : [])
 
   admin_password          = var.kasm_admin_password == "" ? module.passwords["admin"].password : var.kasm_admin_password
@@ -38,6 +42,21 @@ locals {
     var.kasm_db_o11y_password != "" ? var.kasm_db_o11y_password : try(module.passwords["db_o11y"].password, "")
   ) : ""
 
+  ## Kasm 1.20+ telemetry credentials; empty when the feature is off
+  otel_token = local.kasm_otel_enabled ? (
+    var.kasm_otel_token != "" ? var.kasm_otel_token : try(module.passwords["otel_token"].password, "")
+  ) : ""
+  otel_db_monitor_password = local.kasm_otel_enabled ? (
+    var.kasm_otel_db_monitor_password != "" ? var.kasm_otel_db_monitor_password : try(module.passwords["otel_db_monitor"].password, "")
+  ) : ""
+
+  clickhouse_password = var.deploy_clickhouse ? (
+    var.kasm_clickhouse_password != "" ? var.kasm_clickhouse_password : try(module.passwords["clickhouse"].password, "")
+  ) : ""
+  clickhouse_reader_password = var.deploy_clickhouse ? (
+    var.kasm_clickhouse_reader_password != "" ? var.kasm_clickhouse_reader_password : try(module.passwords["clickhouse_reader"].password, "")
+  ) : ""
+
   ## Credential groupings consumed by the AWS Secrets Manager payloads below
   ## (and exposed to callers via module outputs).
   system_credentials_to_upload = merge(
@@ -46,7 +65,10 @@ locals {
       service  = local.service_token,
       manager  = local.manager_token,
     },
-    var.enable_enhanced_db_monitoring ? { db_o11y = local.db_o11y_password } : {}
+    var.enable_enhanced_db_monitoring ? { db_o11y = local.db_o11y_password } : {},
+    local.kasm_otel_enabled ? { otel_token = local.otel_token, otel_db_monitor = local.otel_db_monitor_password } : {},
+    local.kasm_otel_enabled && var.otel_forward_token != "" ? { otel_forward_token = var.otel_forward_token } : {},
+    var.deploy_clickhouse ? { clickhouse = local.clickhouse_password, clickhouse_reader = local.clickhouse_reader_password } : {}
   )
 
   user_credentials_to_upload = {
@@ -66,20 +88,23 @@ locals {
     "${local.standard_customer_name}/${region}/autoscale-config" => {
       region = region
       agent = {
-        ami_id             = data.aws_ami.instance[region].id
+        ami_id             = local.ami_ids[region][local.tier_architecture["agent"]]
         instance_type      = var.agent_instance_type
         iam_role           = local.kasminit_role_name
         security_group_ids = [module.vpc[region].security_group_ids["agent-security-group"]]
-        subnet_ids         = local.public_agent_subnet_ids[region]
+        subnet_ids         = var.agent_type == "private" ? local.private_agent_subnet_ids[region] : local.public_agent_subnet_ids[region]
         ssh_public_key     = local.agent_ssh_public_key
       }
       tags = {
         Deployment_type = var.deployment_type
         Project_name    = local.standard_customer_name
+        Customer_name   = local.standard_customer_name
         Deployed_by     = "Kasm Autoscale"
         Region          = region
+        kasm_role       = "agent"
       }
-      startup_script = local.autoscale_agent_userdata[region]
+      config_override = local.autoscale_agent_config_override
+      startup_script  = local.autoscale_agent_userdata[region]
     }
   }
 

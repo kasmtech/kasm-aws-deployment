@@ -3,24 +3,30 @@ locals {
   backup_bucket_dir      = local.standard_customer_name
   db_private_hostname    = "database.${local.private_domain}"
 
-  database_userdata = base64encode(
-    templatefile("${local.userdata_dir}/${var.db_userdata_file}", merge(var.userdata_template_vars, {
+  ## Tag that an account's snapshot policy selects the database and ClickHouse data volumes by
+  volume_backup_tags = { kasm_backup_policy = "kasm_db" }
+
+  ## gzip: the bundled database script is over EC2's 16 KB user data limit uncompressed
+  database_userdata = base64gzip(
+    templatefile("${local.userdata_dir}/${var.db_userdata_file}", merge(var.userdata_template_vars, local.otel_remote_template_vars[var.primary_region], {
       ADDITIONAL_DATABASE_INSTALL_ARGS = var.database_additional_install_arguments
-      BACKUP_BUCKET_DIR_NAME           = var.generate_db_preseed ? "aws/${local.standard_customer_name}/" : ""
+      BACKUP_BUCKET_DIR_NAME           = "${local.db_preseed_dir}/"
       BLOCK_VOLUME_ID                  = module.db_instance.block_volume_id
       BUCKET_NAME                      = var.db_backup_bucket_name
       BUCKET_NAMESPACE                 = ""
-      BUCKET_REGION                    = var.primary_region
+      BUCKET_REGION                    = var.db_backup_bucket_region
       CUSTOMER_ENV                     = var.kasm_domain_name
       CUSTOMER_NAME                    = local.standard_customer_name
-      CUSTOM_PROPERTIES_FILENAME       = var.generate_db_preseed ? "${var.kasm_version}-default_properties.yaml" : ""
+      CUSTOM_PROPERTIES_OVERRIDES      = var.generate_db_preseed ? local.db_preseed_overrides_key : ""
+      CUSTOM_PROPERTIES_SHA256         = var.generate_db_preseed ? module.custom_properties[0].engineering_yaml_sha256 : ""
+      MERGE_SCRIPT_OBJECT              = var.generate_db_preseed ? local.db_preseed_merge_script_key : ""
+      MERGE_SCRIPT_SHA256              = var.generate_db_preseed ? module.custom_properties[0].merge_script_sha256 : ""
       DB_CONNECTIONS                   = local.allowed_db_connections
       DB_INIT_OVERRIDE                 = "false"
       DB_UPGRADE                       = var.db_schema_upgrade
       DEPLOYMENT_DOMAIN                = var.kasm_domain_name
       DEPLOYMENT_TYPE                  = var.deployment_type
       DOCKER_LOGIN                     = tostring(var.docker_login)
-      DB_O11Y_PASSWORD                 = local.db_o11y_password
       SM_ADMIN_CRED_ID                 = local.sm_admin_cred_arn
       SM_REGION                        = var.primary_region
       SM_SYSTEM_CRED_ID                = local.sm_system_cred_arn
@@ -29,11 +35,6 @@ locals {
       IMAGE_TYPE                       = var.image_type
       KASM_DOMAIN_NAME                 = var.kasm_domain_name
       KASM_DOWNLOAD_URL                = var.kasm_download_url
-      KASM_ADMIN_PASS                  = local.admin_password
-      KASM_DB_PASS                     = local.database_password
-      KASM_MANAGER_TOKEN               = local.manager_token
-      KASM_SERVICE_TOKEN               = local.service_token
-      KASM_USER_PASS                   = local.user_password
       KASM_STIG_OVERRIDE               = var.kasm_stig_url
       KASM_VERSION                     = var.kasm_version
       PRIVATE_IP                       = local.db_private_hostname
@@ -45,10 +46,14 @@ locals {
 module "db_instance" {
   source = "./modules/database_instance"
 
-  ami_id                = data.aws_ami.instance[var.primary_region].id
+  ami_id                = local.ami_ids[var.primary_region][local.tier_architecture["database"]]
   availability_zone     = local.availability_zones[var.primary_region][0]
+  block_volume_tags     = local.volume_backup_tags
   customer_name         = local.standard_customer_name
   db_backup_bucket_name = var.db_backup_bucket_name
+  db_block_volume_size  = var.db_block_volume_size
+  s3_object_prefix      = local.db_preseed_dir
+  kms_key_arn           = var.db_preseed_kms_key_arn
   db_instance_type      = var.db_instance_type
   kasminit_policy_arn   = aws_iam_policy.kasminit.arn
   extra_policy_arns     = { kasm_db_creds_read = aws_iam_policy.kasm_db_creds_read.arn }
@@ -201,33 +206,37 @@ module "rds_failover" {
 module "remote_db_init" {
   source = "./modules/remote_db_init"
 
-  ami_id                 = var.remote_db_init_ami_id != "" ? var.remote_db_init_ami_id : data.aws_ami.instance[var.primary_region].id
-  aws_account_id         = data.aws_caller_identity.this.account_id
-  db_backup_bucket_name  = var.db_backup_bucket_name
-  generate_db_preseed    = var.generate_db_preseed
-  image_type             = var.image_type
-  instance_type          = var.remote_db_init_instance_type
-  force_init             = var.force_remote_db_init
-  kasm_download_url      = var.kasm_download_url
-  kasm_version           = var.kasm_version
-  primary_region         = var.primary_region
-  private_domain         = local.private_domain
-  rds_database_name      = var.rds_database_name
-  rds_master_username    = var.rds_master_username
-  resource_name_prefix   = local.resource_name_prefix
-  root_volume_size       = var.remote_db_init_root_volume_size
-  run_remote_db_init     = var.run_remote_db_init
-  run_remote_db_upgrade  = var.run_remote_db_upgrade
-  security_group_id      = module.vpc[var.primary_region].security_group_ids["${var.primary_region}-webapp-security-group"]
-  sm_admin_cred_arn      = local.sm_admin_cred_arn
-  sm_system_cred_arn     = local.sm_system_cred_arn
-  sm_user_cred_arn       = local.sm_user_cred_arn
-  standard_customer_name = local.standard_customer_name
-  subnet_id              = local.webapp_subnet_ids[0]
-  use_rds                = var.use_rds
-  userdata_dir           = local.userdata_dir
-  userdata_file          = var.db_init_userdata_file
-  vpc_cidr               = local.vpc_cidr[var.primary_region]
+  ami_id                      = var.remote_db_init_ami_id != "" ? var.remote_db_init_ami_id : local.ami_ids[var.primary_region][local.tier_architecture["db_init"]]
+  aws_account_id              = data.aws_caller_identity.this.account_id
+  db_backup_bucket_name       = var.db_backup_bucket_name
+  image_type                  = var.image_type
+  instance_type               = var.remote_db_init_instance_type
+  force_init                  = var.force_remote_db_init
+  kasm_download_url           = var.kasm_download_url
+  kasm_version                = var.kasm_version
+  primary_region              = var.primary_region
+  private_domain              = local.private_domain
+  preseed_merge_script_key    = var.generate_db_preseed ? local.db_preseed_merge_script_key : ""
+  preseed_merge_script_sha256 = var.generate_db_preseed ? module.custom_properties[0].merge_script_sha256 : ""
+  preseed_overrides_key       = var.generate_db_preseed ? local.db_preseed_overrides_key : ""
+  preseed_overrides_sha256    = var.generate_db_preseed ? module.custom_properties[0].engineering_yaml_sha256 : ""
+  preseed_kms_key_arn         = var.db_preseed_kms_key_arn
+  rds_database_name           = var.rds_database_name
+  rds_master_username         = var.rds_master_username
+  resource_name_prefix        = local.resource_name_prefix
+  root_volume_size            = var.remote_db_init_root_volume_size
+  run_remote_db_init          = var.run_remote_db_init
+  run_remote_db_upgrade       = var.run_remote_db_upgrade
+  security_group_id           = module.vpc[var.primary_region].security_group_ids["${var.primary_region}-webapp-security-group"]
+  sm_admin_cred_arn           = local.sm_admin_cred_arn
+  sm_system_cred_arn          = local.sm_system_cred_arn
+  sm_user_cred_arn            = local.sm_user_cred_arn
+  standard_customer_name      = local.standard_customer_name
+  subnet_id                   = local.webapp_subnet_ids[0]
+  use_rds                     = var.use_rds
+  userdata_dir                = local.userdata_dir
+  userdata_file               = var.db_init_userdata_file
+  vpc_cidr                    = local.vpc_cidr[var.primary_region]
 
   providers = {
     aws = aws.regions[var.primary_region]
@@ -236,7 +245,8 @@ module "remote_db_init" {
   depends_on = [
     module.rds_primary,
     module.custom_properties,
-    aws_s3_object.db_preseed,
+    aws_s3_object.db_preseed_overrides,
+    aws_s3_object.db_preseed_merge_script,
     aws_route53_record.database_per_cluster
   ]
 }

@@ -151,7 +151,7 @@ locals {
         upstream_auth_address        = "${var.primary_region}.${local.private_domain}"
         verify_rdp_client_ip         = true
         zone_id                      = ""
-        zone_name                    = var.aws_to_kasm_zone_map[(var.primary_region)]
+        zone_name                    = local.region_kasm_zone_names[var.primary_region]
       }
       }, {
       for region in var.secondary_regions : region => {
@@ -162,7 +162,7 @@ locals {
         primary_manager_id           = ""
         prioritize_static_agents     = true
         proxy_connections            = true
-        proxy_hostname               = "proxy-lb.${var.kasm_domain_name}"
+        proxy_hostname               = "${region}-proxy-lb.${var.kasm_domain_name}"
         proxy_path                   = "desktop"
         proxy_port                   = 443
         proxy_rdp_client_connections = true
@@ -171,11 +171,12 @@ locals {
         upstream_auth_address        = "${region}.${local.private_domain}"
         verify_rdp_client_ip         = true
         zone_id                      = ""
-        zone_name                    = var.aws_to_kasm_zone_map[region]
+        zone_name                    = local.region_kasm_zone_names[region]
       }
       if !contains(var.compute_excluded_regions, region)
     },
     local.local_zones_lb_zone_outputs,
+    local.extra_zones_lb_zone_outputs,
   )
 }
 
@@ -183,8 +184,8 @@ module "public_load_balancers" {
   source   = "./modules/alb"
   for_each = local.compute_regions
 
-  access_logs            = {}
-  certificate_arn        = module.kasm_domain_cert[each.key].cert_arn
+  access_logs            = local.lb_access_logs[each.key]["public"]
+  certificate_arn        = local.certificate_arns[each.key]
   cors_allow_credentials = "true"
   cors_allow_origin      = "https://${var.kasm_domain_name}"
   ## Default target group: webapp-pub-tg when this region hosts webapps (placement),
@@ -272,13 +273,13 @@ resource "aws_route53_record" "public_lb_apex_latency" {
 module "private_load_balancer" {
   source = "./modules/alb"
 
-  access_logs          = {}
-  certificate_arn      = module.kasm_domain_cert[var.primary_region].cert_arn
+  access_logs          = local.lb_access_logs[var.primary_region]["private"]
+  certificate_arn      = local.certificate_arns[var.primary_region]
   https_listener_rules = local.private_lb_https_listener_rules_by_placement[var.primary_region]
   internal             = true
   name                 = "private-lb"
   security_groups      = [module.vpc[var.primary_region].security_group_ids["private-lb-security-group"]]
-  ssl_policy           = null
+  ssl_policy           = var.public_lb_ssl_policy
   subnets              = local.private_lb_subnet_ids_by_placement[var.primary_region]
   target_groups_new    = local.private_lb_target_groups_by_placement[var.primary_region]
   vpc_id               = module.vpc[var.primary_region].vpc_id
@@ -295,13 +296,13 @@ module "private_load_balancers_regional" {
   source   = "./modules/alb"
   for_each = setsubtract(setsubtract(local.webapp_placement_regions, [var.primary_region]), toset(var.compute_excluded_regions))
 
-  access_logs          = {}
-  certificate_arn      = module.kasm_domain_cert[each.key].cert_arn
+  access_logs          = local.lb_access_logs[each.key]["private"]
+  certificate_arn      = local.certificate_arns[each.key]
   https_listener_rules = local.private_lb_https_listener_rules_by_placement[each.key]
   internal             = true
   name                 = "${each.key}-private-lb"
   security_groups      = [module.vpc[each.key].security_group_ids["private-lb-security-group"]]
-  ssl_policy           = null
+  ssl_policy           = var.public_lb_ssl_policy
   subnets              = local.private_lb_subnet_ids_by_placement[each.key]
   target_groups_new    = local.private_lb_target_groups_by_placement[each.key]
   vpc_id               = module.vpc[each.key].vpc_id

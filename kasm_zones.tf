@@ -92,19 +92,19 @@ locals {
           lb_route53_zone = module.public_load_balancers[region].lb_zone_id
         }
         webapp_name_segment = region
-        webapp_security_group_ids = [
-          module.vpc[local.webapp_placement_resolved[region]].security_group_ids["webapp-security-group"],
-          module.vpc[var.primary_region].security_group_ids["${region}-webapp-security-group"]
-        ]
+        webapp_security_group_ids = concat(
+          [module.vpc[local.webapp_placement_resolved[region]].security_group_ids["webapp-security-group"]],
+          local.webapp_placement_resolved[region] == var.primary_region ? [module.vpc[var.primary_region].security_group_ids["${region}-webapp-security-group"]] : []
+        )
         ## Private TG for "${region}-webapp-priv-tg" is now created inside
         ## module.kasm_zone (aws_lb_target_group.webapp_private). Only the
         ## external (public-side) TGs flow through here.
         ## lookup(): during `tofu import` only state is evaluated, and a TG not
         ## yet created is absent from the map; plans always have both keys.
-        webapp_target_group_arns = {
+        webapp_target_group_arns = merge({
           "${region}-webapp-pub-tg" = lookup(local.public_target_group_arns_by_name[local.webapp_placement_resolved[region]], "${region}-webapp-pub-tg", null)
           "webapp-pub-tg"           = lookup(local.public_target_group_arns_by_name[local.webapp_placement_resolved[region]], "webapp-pub-tg", null)
-        }
+        }, local.otel_target_group_arns[local.webapp_placement_resolved[region]])
         webapp_user_data = local.webapp_userdata[region]
       }
     },
@@ -143,15 +143,63 @@ locals {
         webapp_security_group_ids = [
           module.vpc[local.webapp_placement_resolved[lz]].security_group_ids["webapp-security-group"]
         ]
-        webapp_target_group_arns = {
+        webapp_target_group_arns = merge({
           "${lz}-webapp-pub-tg" = local.public_target_group_arns_by_name[local.webapp_placement_resolved[lz]]["${lz}-webapp-pub-tg"]
           "webapp-pub-tg"       = local.public_target_group_arns_by_name[local.webapp_placement_resolved[lz]]["webapp-pub-tg"]
-        }
+        }, local.otel_target_group_arns[local.webapp_placement_resolved[lz]])
         webapp_user_data = local.local_zones_webapp_userdata[lz]
       }
       if !contains(var.compute_excluded_regions, local.local_zone_parent_region[lz])
+    },
+    ## Extra zones of a region (var.zones_per_region): their own webapp and CPX groups,
+    ## target groups and private alias; the proxies, public DNS and security groups are
+    ## the region's.
+    {
+      for zone, info in local.extra_zones : zone => {
+        cpx_provider_region     = info.region
+        cpx_user_data           = local.local_zones_cpx_userdata[zone]
+        deploy_proxy            = false
+        proxy_provider_region   = info.region
+        proxy_target_group_arns = {}
+        proxy_user_data         = null
+        private_dns = {
+          zone_id     = aws_route53_zone.private_zone.zone_id
+          record_name = zone
+          lb_dns_name = local.webapp_placement_resolved[zone] == var.primary_region ? (
+            module.private_load_balancer.lb_dns_name
+            ) : (
+            module.private_load_balancers_regional[local.webapp_placement_resolved[zone]].lb_dns_name
+          )
+          lb_route53_zone = local.webapp_placement_resolved[zone] == var.primary_region ? (
+            module.private_load_balancer.lb_zone_id
+            ) : (
+            module.private_load_balancers_regional[local.webapp_placement_resolved[zone]].lb_zone_id
+          )
+        }
+        public_dns          = null
+        webapp_name_segment = zone
+        webapp_security_group_ids = concat(
+          [module.vpc[local.webapp_placement_resolved[zone]].security_group_ids["webapp-security-group"]],
+          local.webapp_placement_resolved[zone] == var.primary_region ? [module.vpc[var.primary_region].security_group_ids["${info.region}-webapp-security-group"]] : []
+        )
+        webapp_target_group_arns = merge({
+          "${zone}-webapp-pub-tg" = local.public_target_group_arns_by_name[local.webapp_placement_resolved[zone]]["${zone}-webapp-pub-tg"]
+          "webapp-pub-tg"         = local.public_target_group_arns_by_name[local.webapp_placement_resolved[zone]]["webapp-pub-tg"]
+        }, local.otel_target_group_arns[local.webapp_placement_resolved[zone]])
+        webapp_user_data = local.local_zones_webapp_userdata[zone]
+      }
     }
   )
+}
+
+## zones_per_region guard
+resource "terraform_data" "zone_input_guards" {
+  lifecycle {
+    precondition {
+      condition     = length(setsubtract(toset(keys(var.zones_per_region)), local.compute_regions)) == 0
+      error_message = "zones_per_region keys must be deployed regions (primary_region or secondary_regions, less compute_excluded_regions)."
+    }
+  }
 }
 
 module "kasm_zone" {
@@ -168,12 +216,15 @@ module "kasm_zone" {
   private_host_header     = "${each.key}.${local.private_domain}"
   webapp_health_check     = var.webapp_health_check
 
-  webapp_ami_id                = data.aws_ami.instance[local.webapp_placement_resolved[each.key]].id
+  webapp_ami_id                = local.ami_ids[local.webapp_placement_resolved[each.key]][local.tier_architecture["webapp"]]
   webapp_instance_profile_name = module.webapp_role.instance_profile_name
   webapp_instance_type         = var.webapp_instance_type
+  webapp_volume_size           = var.webapp_volume_size
   webapp_name                  = "${local.resource_name_prefix}-${each.value.webapp_name_segment}-webapp-kasm-instance-template"
   webapp_scale_group_settings = {
     name                = "${local.standard_customer_name}-${each.value.webapp_name_segment}-webapp-asg"
+    min_size            = var.webapp_min_size
+    max_size            = max(var.webapp_max_size, var.webapp_min_size)
     health_check_period = var.instance_health_check_grace_period
     subnet_ids          = local.webapp_subnet_ids_by_region[local.webapp_placement_resolved[each.key]]
   }
@@ -182,14 +233,15 @@ module "kasm_zone" {
   webapp_target_group_arns  = each.value.webapp_target_group_arns
   webapp_user_data          = each.value.webapp_user_data
 
-  cpx_ami_id                = data.aws_ami.instance[each.value.cpx_provider_region].id
+  cpx_ami_id                = local.ami_ids[each.value.cpx_provider_region][local.tier_architecture["cpx"]]
   cpx_instance_profile_name = local.kasminit_instance_profile
   cpx_instance_type         = var.cpx_instance_type
+  cpx_volume_size           = var.cpx_volume_size
   cpx_name                  = "${local.resource_name_prefix}-${each.value.webapp_name_segment}-cpx-kasm-instance-template"
   cpx_scale_group_settings = {
     name                = "${local.standard_customer_name}-${each.value.webapp_name_segment}-cpx-asg"
-    min_size            = 1
-    max_size            = 3
+    min_size            = var.cpx_min_size
+    max_size            = max(var.cpx_max_size, var.cpx_min_size)
     subnet_ids          = local.cpx_subnet_ids[each.value.cpx_provider_region]
     health_check_period = var.instance_health_check_grace_period
     cool_down_period    = 600
@@ -201,14 +253,15 @@ module "kasm_zone" {
   cpx_user_data          = each.value.cpx_user_data
 
   deploy_proxy                = each.value.deploy_proxy
-  proxy_ami_id                = data.aws_ami.instance[each.value.proxy_provider_region].id
+  proxy_ami_id                = local.ami_ids[each.value.proxy_provider_region][local.tier_architecture["proxy"]]
   proxy_instance_profile_name = local.kasminit_instance_profile
   proxy_instance_type         = var.proxy_instance_type
+  proxy_volume_size           = var.proxy_volume_size
   proxy_name                  = "${local.resource_name_prefix}-${each.value.proxy_provider_region}-proxy-kasm-instance-template"
   proxy_scale_group_settings = each.value.deploy_proxy ? {
     name                = "${local.standard_customer_name}-${each.value.proxy_provider_region}-proxy-asg"
-    min_size            = 2
-    max_size            = 5
+    min_size            = var.proxy_min_size
+    max_size            = max(var.proxy_max_size, var.proxy_min_size)
     subnet_ids          = local.proxy_subnet_ids[each.value.proxy_provider_region]
     health_check_period = var.instance_health_check_grace_period
     cool_down_period    = 600
@@ -224,10 +277,11 @@ module "kasm_zone" {
   public_dns  = each.value.public_dns
 
   providers = {
-    aws.webapp  = aws.regions[local.webapp_placement_resolved[each.key]]
-    aws.cpx     = aws.regions[each.value.cpx_provider_region]
-    aws.proxy   = aws.regions[each.value.proxy_provider_region]
-    aws.route53 = aws.regions[var.primary_region]
+    aws.webapp     = aws.regions[local.webapp_placement_resolved[each.key]]
+    aws.cpx        = aws.regions[each.value.cpx_provider_region]
+    aws.proxy      = aws.regions[each.value.proxy_provider_region]
+    aws.route53    = aws.regions[var.primary_region]
+    aws.public_dns = aws.dns
   }
 }
 

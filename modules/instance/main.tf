@@ -5,7 +5,7 @@ resource "aws_instance" "this" {
   instance_type               = var.instance_type
   subnet_id                   = var.subnet_id
   key_name                    = var.ssh_key_name
-  user_data                   = var.user_data
+  user_data_base64            = var.user_data
   vpc_security_group_ids      = var.security_group_ids
 
   dynamic "root_block_device" {
@@ -33,16 +33,26 @@ resource "aws_instance" "this" {
   monitoring = true
 
   tags = {
-    Name = var.name
+    Name      = var.name
+    kasm_role = var.kasm_role
   }
 
+  ## Userdata only runs at first boot; a change to it must not stop and start a running
+  ## instance. user_data stays ignored for instances created before user_data_base64 was used.
   lifecycle {
-    ignore_changes = [ami]
+    ignore_changes = [ami, user_data, user_data_base64]
   }
 }
 
 resource "aws_volume_attachment" "block_device" {
+  count = var.attach_block_device ? 1 : 0
+
   device_name = "/dev/sdf"
   volume_id   = var.block_device_id
   instance_id = aws_instance.this.id
+}
+
+moved {
+  from = aws_volume_attachment.block_device
+  to   = aws_volume_attachment.block_device[0]
 }

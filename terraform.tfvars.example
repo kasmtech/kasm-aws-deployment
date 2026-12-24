@@ -36,10 +36,10 @@ deployment_type = "Multi-Region"
 primary_region    = "us-east-1"
 secondary_regions = []
 
-## Kasm zone name for each region (primary_region + secondary_regions)
-aws_to_kasm_zone_map = {
-  us-east-1 = "USA-(Virginia)"
-}
+## Kasm zones are named aws-<region>. To give a zone another name:
+# aws_to_kasm_zone_map = {
+#   us-east-1 = "USA-(Virginia)"
+# }
 
 number_of_availability_zones = 2
 
@@ -78,8 +78,9 @@ generate_passwords = true
 public_web_access_ips  = ["198.51.100.0/24"]
 public_ssh_ingress_ips = ["198.51.100.10/32"]
 
-deploy_waf     = true
-waf_bypass_ips = ["198.51.100.10/32"]
+deploy_waf         = true
+waf_default_action = "inspect"
+waf_bypass_ips     = ["198.51.100.10/32"]
 
 #######################################
 ##                                   ##
@@ -90,9 +91,10 @@ waf_bypass_ips = ["198.51.100.10/32"]
 ## false = single EC2 database instance; true = Aurora PostgreSQL
 use_rds = false
 
-## Existing S3 bucket in primary_region for DB backups and the generated
-## default_properties.yaml. The module grants access to it but does not create it.
-db_backup_bucket_name = "example-kasm-db-backups"
+## Existing S3 bucket for DB backups and the generated DB preseed, and its region.
+## The module grants access to the bucket but does not create it.
+db_backup_bucket_name   = "example-kasm-db-backups"
+db_backup_bucket_region = "us-east-1"
 
 #######################################
 ##                                   ##
@@ -101,6 +103,6 @@ db_backup_bucket_name = "example-kasm-db-backups"
 #######################################
 
 # webapp_instance_type = "t8i.medium"
-# agent_instance_type  = "t3.medium"
-# db_instance_type     = "t3.medium"
+# agent_instance_type  = "t3.large"
+# db_instance_type     = "t3.large"
 # db_block_volume_size = 100

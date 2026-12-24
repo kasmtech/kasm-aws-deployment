@@ -20,7 +20,9 @@ locals {
           ## uniformly regardless of placement.
           "webapp-security-group",
           "windows-security-group"
-        ]
+        ],
+        var.deploy_clickhouse ? ["clickhouse-security-group"] : [],
+        contains(local.otel_collector_lb_regions, var.primary_region) ? ["otel-collector-lb-security-group"] : []
       ),
     },
     {
@@ -31,7 +33,7 @@ locals {
       ## webapp-security-group and private-lb-security-group follow the same
       ## pre-create pattern so that adding a zone to var.webapp_deployment_target
       ## later doesn't need a separate SG-creation apply.
-      for region in var.secondary_regions : region => [
+      for region in var.secondary_regions : region => concat([
         "agent-security-group",
         "cpx-security-group",
         "database-security-group",
@@ -41,7 +43,9 @@ locals {
         "public-lb-security-group",
         "webapp-security-group",
         "windows-security-group"
-      ]
+        ],
+        contains(local.otel_collector_lb_regions, region) ? ["otel-collector-lb-security-group"] : []
+      )
     }
   )
 
@@ -59,7 +63,11 @@ locals {
           local.nfs_sg_rules[var.primary_region],
           local.public_load_balancer_sg_rules[var.primary_region],
           local.windows_sg_rules[var.primary_region]
-      ])
+        ],
+        var.deploy_clickhouse ? [local.clickhouse_sg_rules] : [],
+        contains(local.otel_collector_lb_regions, var.primary_region) ? [local.otel_collector_lb_sg_rules[var.primary_region]] : [],
+        var.deploy_bastion ? local.bastion_ssh_sg_rules[var.primary_region] : []
+      )
       }, {
       for region in var.secondary_regions : region => concat(
         [
@@ -72,7 +80,9 @@ locals {
           local.webapp_sg_rules_by_placement[region],
           local.windows_sg_rules[region]
         ],
-        contains(var.rds_dr_regions, region) ? [local.database_sg_rules_by_placement[region]] : []
+        contains(var.rds_dr_regions, region) ? [local.database_sg_rules_by_placement[region]] : [],
+        contains(local.otel_collector_lb_regions, region) ? [local.otel_collector_lb_sg_rules[region]] : [],
+        var.deploy_bastion ? local.bastion_ssh_sg_rules[region] : []
       )
     }
   )
@@ -84,7 +94,7 @@ locals {
     sgid                  = module.vpc[var.primary_region].security_group_ids["bastion-security-group"]
     sg_name               = "bastion-security-group"
     enable_default_egress = true
-    rules = [
+    rules = length(var.public_ssh_ingress_ips) > 0 ? [
       {
         key         = "ssh-from-public"
         description = "Bastion SSH ingress from Public IPs"
@@ -93,6 +103,42 @@ locals {
         from_port   = 22
         to_port     = 22
         cidr_blocks = var.public_ssh_ingress_ips
+      }
+    ] : []
+  }
+
+  ## SSH from the bastion to the webapp and CPX groups, which had no rule for it. Other
+  ## regions admit the primary's public load balancer subnets, where the bastion sits,
+  ## as the agent and proxy groups already do.
+  bastion_ssh_sg_rules = {
+    for region in local.all_regions : region => [
+      for sg_name in concat(
+        ["cpx-security-group", "webapp-security-group"],
+        region == var.primary_region ? [for zone_region in local.all_regions_list : "${zone_region}-webapp-security-group"] : []
+        ) : {
+        sgid    = module.vpc[region].security_group_ids[sg_name]
+        sg_name = sg_name
+        rules = [
+          region == var.primary_region ? {
+            key         = "ssh-from-bastion"
+            description = "SSH ingress from Bastion Host"
+            type        = "ingress"
+            protocol    = "tcp"
+            from_port   = 22
+            to_port     = 22
+            cidr_blocks = [""]
+            source_sgid = module.vpc[var.primary_region].security_group_ids["bastion-security-group"]
+            } : {
+            key         = "ssh-from-bastion-subnets"
+            description = "SSH ingress from Bastion Host"
+            type        = "ingress"
+            protocol    = "tcp"
+            from_port   = 22
+            to_port     = 22
+            cidr_blocks = values(local.public_lb_subnets[var.primary_region])[*].cidr_block
+            source_sgid = ""
+          }
+        ]
       }
     ]
   }
@@ -329,7 +375,7 @@ locals {
       sgid                  = module.vpc[region].security_group_ids["webapp-security-group"]
       sg_name               = "webapp-security-group"
       enable_default_egress = true
-      rules = [
+      rules = concat([
         {
           key         = "https-from-public-lb"
           description = "Webapp HTTPS ingress from Public LB"
@@ -375,7 +421,26 @@ locals {
           to_port     = 443
           source_sgid = module.vpc[region].security_group_ids["windows-security-group"]
         }
-      ]
+        ], contains(local.otel_collector_lb_regions, region) ? [
+        {
+          key         = "otel-from-collector-lb"
+          description = "Webapp OTel collector ingress from the collector load balancer"
+          type        = "ingress"
+          protocol    = "tcp"
+          from_port   = 4317
+          to_port     = 4317
+          source_sgid = lookup(module.vpc[region].security_group_ids, "otel-collector-lb-security-group", null)
+        },
+        {
+          key         = "health-check-from-collector-lb"
+          description = "Webapp health check from the collector load balancer"
+          type        = "ingress"
+          protocol    = "tcp"
+          from_port   = var.webapp_health_check.port
+          to_port     = var.webapp_health_check.port
+          source_sgid = lookup(module.vpc[region].security_group_ids, "otel-collector-lb-security-group", null)
+        }
+      ] : [])
     }
   }
 
@@ -405,7 +470,7 @@ locals {
           source_sgid = module.vpc[region].security_group_ids["webapp-security-group"]
         },
         {
-          key         = "ssh-from-bastion-drg"
+          key         = "ssh-from-bastion-subnets"
           description = "Database SSH ingress from Bastion (cross-region via DRG)"
           type        = "ingress"
           protocol    = "tcp"
@@ -500,7 +565,7 @@ locals {
           }
           ] : [
           {
-            key         = "ssh-from-bastion-drg"
+            key         = "ssh-from-bastion-subnets"
             description = "Agent SSH ingress Bastion"
             type        = "ingress"
             protocol    = "tcp"
@@ -603,7 +668,7 @@ locals {
       enable_default_egress = true
       rules = [
         {
-          key         = "ssh-from-bastion-drg"
+          key         = "ssh-from-bastion-subnets"
           description = "Proxy SSH ingress Bastion"
           type        = "ingress"
           protocol    = "tcp"

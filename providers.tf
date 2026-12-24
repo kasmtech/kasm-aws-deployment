@@ -58,6 +58,7 @@ locals {
   ## (e.g. ap-east-2, il-central-1) reject STS with InvalidClientTokenId.
   provider_active_regions = setunion(
     local.all_regions,
+    toset([var.db_backup_bucket_region]),
     toset(var.rds_dr_regions),
     toset(keys(var.local_zones)),
     toset(values(var.webapp_deployment_target)),

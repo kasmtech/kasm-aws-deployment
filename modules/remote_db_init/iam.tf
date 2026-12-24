@@ -7,15 +7,29 @@
 data "aws_iam_policy_document" "this" {
   count = local.run_remote_db_init ? 1 : 0
 
-  statement {
-    sid    = "ReadPreseedYAML"
-    effect = "Allow"
-    actions = [
-      "s3:GetObject"
-    ]
-    resources = [
-      "arn:aws:s3:::${var.db_backup_bucket_name}/${local.preseed_s3_key}"
-    ]
+  dynamic "statement" {
+    for_each = var.preseed_overrides_key != "" ? [1] : []
+    content {
+      sid    = "ReadPreseedOverrides"
+      effect = "Allow"
+      actions = [
+        "s3:GetObject"
+      ]
+      resources = [
+        "arn:aws:s3:::${var.db_backup_bucket_name}/${var.preseed_overrides_key}",
+        "arn:aws:s3:::${var.db_backup_bucket_name}/${var.preseed_merge_script_key}"
+      ]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = var.preseed_overrides_key != "" && var.preseed_kms_key_arn != null ? [1] : []
+    content {
+      sid       = "DecryptPreseedOverrides"
+      effect    = "Allow"
+      actions   = ["kms:Decrypt"]
+      resources = [var.preseed_kms_key_arn]
+    }
   }
 
   ## Upgrade mode only: the pre-upgrade pg_dump is copied to S3 so it outlives

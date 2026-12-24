@@ -9,19 +9,45 @@ variable "aws_account_id" {
 }
 
 variable "db_backup_bucket_name" {
-  description = "S3 bucket holding the rendered default_properties.yaml preseed. Read by the init job and granted via the IAM policy."
+  description = "S3 bucket holding the DB preseed overrides and merge script. Read by the init job and granted via the IAM policy."
   type        = string
+}
+
+variable "preseed_overrides_key" {
+  description = "Bucket key of the DB preseed overrides YAML. Empty skips the preseed and the installer uses its built-in seed."
+  type        = string
+  default     = ""
+}
+
+variable "preseed_overrides_sha256" {
+  description = "SHA-256 of the DB preseed overrides YAML, verified after download."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "preseed_merge_script_key" {
+  description = "Bucket key of merge_preseed.py."
+  type        = string
+  default     = ""
+}
+
+variable "preseed_kms_key_arn" {
+  description = "KMS key the preseed objects are encrypted with; null for the account's aws/s3 key"
+  type        = string
+  default     = null
+}
+
+variable "preseed_merge_script_sha256" {
+  description = "SHA-256 of merge_preseed.py, verified after download."
+  type        = string
+  default     = ""
 }
 
 variable "force_init" {
   description = "Whether or not to force init the remote db"
   type        = bool
   default     = false
-}
-
-variable "generate_db_preseed" {
-  description = "When true, the init job pulls a rendered default_properties.yaml from S3. When false, the installer falls back to its built-in seed (no S3 object needed)."
-  type        = bool
 }
 
 variable "image_type" {

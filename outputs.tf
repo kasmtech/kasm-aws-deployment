@@ -97,7 +97,7 @@ output "nat_public_ips" {
 
 output "agent_ami_ids" {
   description = "Per-region resolved agent AMI id."
-  value       = { for r in local.all_regions : r => data.aws_ami.instance[r].id }
+  value       = { for r in local.all_regions : r => local.ami_ids[r][local.tier_architecture["agent"]] }
 }
 
 output "windows_ami_ids" {
@@ -108,6 +108,21 @@ output "windows_ami_ids" {
 output "public_agent_subnet_ids" {
   description = "Per-region public agent subnet ids."
   value       = local.public_agent_subnet_ids
+}
+
+output "kasm_otel_enabled" {
+  description = "Whether the Kasm 1.20 OpenTelemetry wiring is on."
+  value       = local.kasm_otel_enabled
+}
+
+output "kasm_zones" {
+  description = "Kasm zone name per zone key (region, extra zone or Local Zone)."
+  value       = { for zone, settings in local.lb_zone_outputs : zone => settings.zone_name }
+}
+
+output "private_agent_subnet_ids" {
+  description = "Per-region private agent subnet ids."
+  value       = local.private_agent_subnet_ids
 }
 
 output "public_windows_subnet_ids" {
@@ -125,6 +140,11 @@ output "lz_agent_subnet_ids" {
   value       = local.lz_agent_subnet_ids
 }
 
+output "autoscale_agent_config_override" {
+  description = "Kasm AWS config override for the agents Kasm launches."
+  value       = local.autoscale_agent_config_override
+}
+
 #######################################
 ##            Userdata               ##
 #######################################
@@ -132,6 +152,12 @@ output "lz_agent_subnet_ids" {
 output "autoscale_agent_userdata" {
   description = "Per-region rendered autoscale agent userdata."
   value       = local.autoscale_agent_userdata
+  sensitive   = true
+
+  precondition {
+    condition     = alltrue([for script in values(local.autoscale_agent_userdata) : length(script) <= local.agent_userdata_max_length])
+    error_message = "The agent startup script must render to at most ${local.agent_userdata_max_length} characters to fit EC2 user data."
+  }
 }
 
 output "windows_user_data" {
@@ -174,9 +200,32 @@ output "user_credentials_to_upload" {
 ##          DB preseed               ##
 #######################################
 
-output "default_properties_yaml" {
-  description = "Generated default_properties.yaml (null when generate_db_preseed = false). Callers upload it wherever the DB preseed is read from."
-  value       = try(module.custom_properties[0].default_properties_yaml, null)
+## Callers that set upload_db_preseed = false store these two files under the two keys.
+output "db_preseed_overrides_yaml" {
+  description = "DB preseed overrides YAML (null when generate_db_preseed = false)."
+  value       = try(module.custom_properties[0].engineering_yaml, null)
+  sensitive   = true
+}
+
+output "db_preseed_overrides_key" {
+  description = "Bucket key the database reads the DB preseed overrides from."
+  value       = local.db_preseed_overrides_key
+}
+
+output "db_preseed_merge_script" {
+  description = "merge_preseed.py content (null when generate_db_preseed = false)."
+  value       = try(module.custom_properties[0].merge_script, null)
+}
+
+output "db_preseed_merge_script_key" {
+  description = "Bucket key the database reads merge_preseed.py from."
+  value       = local.db_preseed_merge_script_key
+}
+
+output "api_credentials" {
+  description = "Key and generated password of each seeded API account, keyed like api_preseeds."
+  value       = try(module.custom_properties[0].api_credentials, {})
+  sensitive   = true
 }
 
 #########################################################################################
@@ -292,4 +341,72 @@ output "private_lb_regional_zone_ids" {
 output "private_lb_regional_target_group_arns_by_name" {
   description = "Per-placement-region private ALB target-group ARNs keyed by TG name (non-primary placements only)."
   value       = { for r, m in module.private_load_balancers_regional : r => m.target_group_arns_by_name }
+}
+
+output "bastion_public_ip" {
+  description = "Bastion public IP; null without a bastion"
+  value       = one(module.bastion_instance[*].public_ip)
+}
+
+## Deployment summary
+
+output "aws_account_id" {
+  description = "AWS account the deployment lives in"
+  value       = data.aws_caller_identity.this.account_id
+}
+
+output "region_kasm_zone_names" {
+  description = "Kasm zone name per deployment region: aws-<region> unless aws_to_kasm_zone_map overrides it"
+  value       = local.region_kasm_zone_names
+}
+
+output "route53_zone_name" {
+  description = "Public Route53 hosted zone name (the Kasm domain)"
+  value       = var.kasm_domain_name
+}
+
+output "route53_name_servers" {
+  description = "Public zone name servers (only populated when create_route53_zone = true)"
+  value       = var.create_route53_zone ? aws_route53_zone.public_zone[0].name_servers : []
+}
+
+output "route53_parent_zone_id" {
+  description = "Parent zone id holding the NS delegation (only populated when parent_dns_zone_name is set)"
+  value       = local.delegate_ns_to_parent ? data.aws_route53_zone.parent[0].zone_id : null
+}
+
+output "route53_public_lb_dns_records" {
+  description = "A records for the regional public load balancers (region => fqdn); only with more than one webapp placement region"
+  value       = { for region, record in aws_route53_record.public_lb_dns_records : region => record.fqdn }
+}
+
+output "route53_upstream_auth_dns_records" {
+  description = "Per-zone public A records the zone's upstream auth and host routing use (zone key => fqdn)"
+  value       = { for zone, mod in module.kasm_zone : zone => mod.public_lb_record_fqdn if mod.public_lb_record_fqdn != null }
+}
+
+output "route53_query_log_group_name" {
+  description = "CloudWatch Logs group (us-east-1, DNS account) receiving Route53 query logs (only populated when query logging is enabled)"
+  value       = local.route53_query_logging ? aws_cloudwatch_log_group.route53_query_log[0].name : null
+}
+
+output "clickhouse_private_hostnames" {
+  description = "Private DNS hostname of the Kasm 1.20+ dedicated ClickHouse node per region (empty when deploy_clickhouse is false)"
+  value       = var.deploy_clickhouse ? { (var.primary_region) = local.clickhouse_private_hostname } : {}
+}
+
+output "otel_collector_hostnames" {
+  description = "Hostname remote OTel collectors forward to (TCP 4317) per zone key (empty when the Kasm 1.20 OTel wiring is off)"
+  value       = local.kasm_otel_enabled ? local.otel_collector_hostname : {}
+}
+
+output "kasm_zone_details" {
+  description = "Kasm zones by zone key: AWS region, zone name, and the private LB alias the zone's agents and CPX reach its managers through"
+  value = {
+    for zone, settings in local.lb_zone_outputs : zone => {
+      region                = lookup(local.sub_zone_parent_region, zone, zone)
+      zone_name             = settings.zone_name
+      upstream_auth_address = settings.upstream_auth_address
+    }
+  }
 }

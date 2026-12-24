@@ -20,18 +20,20 @@ ADDITIONAL_INSTALL_ARGS='${ADDITIONAL_DATABASE_INSTALL_ARGS}'
 # EBS volume ID of the data volume (e.g. vol-0123456789abcdef0)
 BLOCK_VOLUME_ID='${BLOCK_VOLUME_ID}'
 
-# Kasm bootstrap credentials (used only on fresh DB init)
-KASM_DB_PASS='${KASM_DB_PASS}'
-KASM_USER_PASS='${KASM_USER_PASS}'
-KASM_ADMIN_PASS='${KASM_ADMIN_PASS}'
-KASM_MANAGER_TOKEN='${KASM_MANAGER_TOKEN}'
-KASM_SERVICE_TOKEN='${KASM_SERVICE_TOKEN}'
+# Secrets Manager secrets holding the Kasm credentials
+SM_REGION='${SM_REGION}'
+SM_SYSTEM_CRED_ID='${SM_SYSTEM_CRED_ID}'
+SM_USER_CRED_ID='${SM_USER_CRED_ID}'
+SM_ADMIN_CRED_ID='${SM_ADMIN_CRED_ID}'
 DB_INIT_OVERRIDE='${DB_INIT_OVERRIDE}'
 
-# Custom default_properties.yaml (optional — empty string to skip)
+# DB preseed overrides merged over the packaged seed (optional — empty string to skip)
 BUCKET_NAME='${BUCKET_NAME}'
 BUCKET_REGION='${BUCKET_REGION}'
-CUSTOM_PROPERTIES_FILENAME='${CUSTOM_PROPERTIES_FILENAME}'
+CUSTOM_PROPERTIES_OVERRIDES='${CUSTOM_PROPERTIES_OVERRIDES}'
+CUSTOM_PROPERTIES_SHA256='${CUSTOM_PROPERTIES_SHA256}'
+MERGE_SCRIPT_OBJECT='${MERGE_SCRIPT_OBJECT}'
+MERGE_SCRIPT_SHA256='${MERGE_SCRIPT_SHA256}'
 
 # Backup cron (optional — empty BACKUP_BUCKET_DIR_NAME skips cron creation)
 BACKUP_BUCKET_DIR_NAME='${BACKUP_BUCKET_DIR_NAME}'
@@ -40,7 +42,10 @@ DB_CONNECTIONS='${DB_CONNECTIONS}'
 
 # Enhanced DB monitoring (optional — creates a read-only db-o11y account)
 ENHANCED_DB_MONITORING='${ENHANCED_DB_MONITORING}'
-DB_O11Y_PASSWORD='${DB_O11Y_PASSWORD}'
+
+# Kasm 1.20+ observability; all empty when disabled
+OTEL_ENABLED='${OTEL_ENABLED}'
+OTEL_COLLECTOR_HOSTNAME='${OTEL_COLLECTOR_HOSTNAME}'
 
 ##############################################################################
 # Static constants
@@ -202,6 +207,36 @@ if pgrep apt > /dev/null; then
 fi
 
 ##############################################################################
+# Credentials, read from Secrets Manager with the instance role
+##############################################################################
+# Retries cover IAM propagation on first boot
+sm_get() {
+    local attempt
+    for attempt in 1 2 3 4 5; do
+        if aws secretsmanager get-secret-value --region "$${SM_REGION}" --secret-id "$1" --query SecretString --output text; then
+            return 0
+        fi
+        echo "Attempt $${attempt}/5 to read $${1} failed; retrying in $((attempt * 10)) seconds..." >&2
+        sleep $((attempt * 10))
+    done
+    echo "ERROR: could not read $${1} from Secrets Manager" >&2
+    return 1
+}
+
+SYSTEM_CREDS="$(sm_get "$${SM_SYSTEM_CRED_ID}")"
+USER_CREDS="$(sm_get "$${SM_USER_CRED_ID}")"
+ADMIN_CREDS="$(sm_get "$${SM_ADMIN_CRED_ID}")"
+KASM_DB_PASS="$(jq -r .database <<< "$${SYSTEM_CREDS}")"
+KASM_SERVICE_TOKEN="$(jq -r .service <<< "$${SYSTEM_CREDS}")"
+KASM_MANAGER_TOKEN="$(jq -r .manager <<< "$${SYSTEM_CREDS}")"
+DB_O11Y_PASSWORD="$(jq -r '.db_o11y // empty' <<< "$${SYSTEM_CREDS}")"
+OTEL_TOKEN="$(jq -r '.otel_token // empty' <<< "$${SYSTEM_CREDS}")"
+OTEL_DB_MONITOR_PASSWORD="$(jq -r '.otel_db_monitor // empty' <<< "$${SYSTEM_CREDS}")"
+KASM_USER_PASS="$(jq -r .password <<< "$${USER_CREDS}")"
+KASM_ADMIN_PASS="$(jq -r .password <<< "$${ADMIN_CREDS}")"
+unset SYSTEM_CREDS USER_CREDS ADMIN_CREDS
+
+##############################################################################
 # Kasm install prep
 ##############################################################################
 SCRIPT_PATH=$(mktemp -d)
@@ -282,24 +317,41 @@ else
     )
 fi
 
-# Optional: fetch a customer-supplied default_properties.yaml from S3 before install
-if [[ -n "$${CUSTOM_PROPERTIES_FILENAME}" ]] && [[ -n "$${BUCKET_NAME}" ]]; then
-    echo "Waiting for s3://$${BUCKET_NAME}/$${BACKUP_BUCKET_DIR_NAME}$${CUSTOM_PROPERTIES_FILENAME} to be available..."
-    while [[ -z "$(aws s3 ls "s3://$${BUCKET_NAME}/$${BACKUP_BUCKET_DIR_NAME}$${CUSTOM_PROPERTIES_FILENAME}" 2>/dev/null)" ]]; do
+# Merge the DB preseed overrides over the default_properties.yaml seed shipped in the
+# Kasm release, so the seed always matches the installed version. install.sh seeds the
+# database from this file.
+if [[ -n "$${CUSTOM_PROPERTIES_OVERRIDES}" ]] && [[ -n "$${BUCKET_NAME}" ]]; then
+    SEED_FILE="$${KASM_DOWNLOAD_FOLDER}/kasm_release/conf/database/seed_data/default_properties.yaml"
+    OVERRIDES_FILE="$${KASM_DOWNLOAD_FOLDER}/default_properties-overrides.yaml"
+    MERGE_SCRIPT="$${KASM_DOWNLOAD_FOLDER}/merge_preseed.py"
+
+    if [[ ! -f "$${SEED_FILE}" ]]; then
+        echo "ERROR: packaged seed file $${SEED_FILE} not found; cannot apply the DB preseed overrides" >&2
+        exit 1
+    fi
+
+    # The objects can land a little after the instance boots; wait up to 10 minutes
+    for attempt in $(seq 1 60); do
+        aws s3 cp "s3://$${BUCKET_NAME}/$${CUSTOM_PROPERTIES_OVERRIDES}" "$${OVERRIDES_FILE}" --region "$${BUCKET_REGION}" \
+            && aws s3 cp "s3://$${BUCKET_NAME}/$${MERGE_SCRIPT_OBJECT}" "$${MERGE_SCRIPT}" --region "$${BUCKET_REGION}" \
+            && break
+        echo "Waiting for the DB preseed objects in s3://$${BUCKET_NAME} (attempt $${attempt}/60)..."
         sleep 10
     done
 
-    DEFAULT_PROPERTIES_PATH="$${KASM_DOWNLOAD_FOLDER}/kasm_release/conf/database/seed_data"
-    mv "$${DEFAULT_PROPERTIES_PATH}/default_properties.yaml" \
-       "$${DEFAULT_PROPERTIES_PATH}/default_properties.yaml.bak"
-    aws s3 cp "s3://$${BUCKET_NAME}/$${BACKUP_BUCKET_DIR_NAME}$${CUSTOM_PROPERTIES_FILENAME}" \
-              "$${DEFAULT_PROPERTIES_PATH}/default_properties.yaml" \
-              --region "$${BUCKET_REGION}"
+    # Verify both downloads against what Terraform rendered before running anything from the bucket
+    echo "$${CUSTOM_PROPERTIES_SHA256}  $${OVERRIDES_FILE}" | sha256sum -c - || exit 1
+    echo "$${MERGE_SCRIPT_SHA256}  $${MERGE_SCRIPT}" | sha256sum -c - || exit 1
 
-    if [[ "$(wc -l < "$${DEFAULT_PROPERTIES_PATH}/default_properties.yaml")" -eq 0 ]]; then
-        mv "$${DEFAULT_PROPERTIES_PATH}/default_properties.yaml.bak" \
-           "$${DEFAULT_PROPERTIES_PATH}/default_properties.yaml"
+    if ! python3 -c 'import yaml' 2>/dev/null; then
+        apt-get update
+        apt-get -o DPkg::Lock::Timeout=-1 install -y python3-yaml
     fi
+
+    python3 "$${MERGE_SCRIPT}" "$${SEED_FILE}" "$${OVERRIDES_FILE}" "$${SEED_FILE}.merged" || exit 1
+    mv "$${SEED_FILE}.merged" "$${SEED_FILE}"
+    rm -f "$${OVERRIDES_FILE}"
+    echo "Applied the DB preseed overrides to $${SEED_FILE}"
 fi
 
 create_swap
@@ -309,10 +361,19 @@ create_db_volume
 sed -i "/Installing Database Role/a sed -i -e '/volume rm/d; /volume create/d' /opt/kasm/$${KASM_VERSION}/bin/utils/db_init" \
     "$${KASM_DOWNLOAD_FOLDER}/kasm_release/install.sh"
 
+# Kasm 1.20+: the db role's OTel collector forwards Postgres logs and metrics to the webapps'
+# central collector (TCP 4317) and reads Postgres as the kasm_otel_monitor role, which db_init
+# creates with this password (the webapps are given the same one).
+OTEL_ARGS=()
+if [[ "$${OTEL_ENABLED,,}" = 'true' ]]; then
+    OTEL_ARGS+=("--otel-token" "$${OTEL_TOKEN}" "--otel-collector-hostname" "$${OTEL_COLLECTOR_HOSTNAME}" "--otel-db-monitor-password" "$${OTEL_DB_MONITOR_PASSWORD}")
+fi
+
 # Install Kasm DB role
 bash "$${KASM_DOWNLOAD_FOLDER}/kasm_release/install.sh" \
     -S "$${ROLE}" -e -H \
     "$${DB_ARGS[@]}" \
+    "$${OTEL_ARGS[@]}" \
     "$${ADDITIONAL_INSTALL_ARGS}"
 
 ##############################################################################

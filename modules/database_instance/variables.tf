@@ -8,6 +8,12 @@ variable "availability_zone" {
   type        = string
 }
 
+variable "block_volume_tags" {
+  description = "Tags for the database EBS volume, besides Name"
+  type        = map(string)
+  default     = {}
+}
+
 variable "customer_name" {
   description = "Standardized customer name used as the prefix for the database instance Name tag and IAM policy"
   type        = string
@@ -16,6 +22,17 @@ variable "customer_name" {
 variable "db_backup_bucket_name" {
   description = "Name of the S3 bucket the database instance is permitted to read/write backups to"
   type        = string
+}
+
+variable "s3_object_prefix" {
+  description = "Key prefix in db_backup_bucket_name the instance may list, read and write (the deployment's preseed and backups)"
+  type        = string
+}
+
+variable "kms_key_arn" {
+  description = "KMS key the DB preseed objects are encrypted with; null for the account's aws/s3 key"
+  type        = string
+  default     = null
 }
 
 variable "db_block_volume_size" {
