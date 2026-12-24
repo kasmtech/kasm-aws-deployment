@@ -81,9 +81,10 @@ variable "https_listener_rules" {
 }
 
 variable "ssl_policy" {
-  description = "The SSL policy to attach to the HTTPS listener"
+  description = "TLS security policy of the HTTPS listener"
   type        = string
-  default     = null
+  default     = "ELBSecurityPolicy-TLS13-1-3-PQ-2025-09"
+  nullable    = false
 }
 
 variable "cors_allow_origin" {

@@ -2,6 +2,8 @@ data "aws_ec2_instance_type" "this" {
   instance_type = var.instance_type
 }
 
+data "aws_default_tags" "this" {}
+
 ## Create instance launch template
 resource "aws_launch_template" "this" {
   name                   = var.name
@@ -64,6 +66,21 @@ resource "aws_launch_template" "this" {
     }
   }
 
+  ## The provider's default tags do not reach the instances and volumes a group launches
+  dynamic "tag_specifications" {
+    for_each = {
+      for resource_type, tags in {
+        instance = merge(data.aws_default_tags.this.tags, { kasm_role = var.kasm_role })
+        volume   = data.aws_default_tags.this.tags
+      } : resource_type => tags if length(tags) > 0
+    }
+
+    content {
+      resource_type = tag_specifications.key
+      tags          = tag_specifications.value
+    }
+  }
+
   tags = {
     Name        = "${var.system_role}-kasm-instance-config"
     Description = "Kasm ${var.system_role} instance Launch template for Kasm Autoscaler"
@@ -88,7 +105,7 @@ resource "aws_autoscaling_group" "this" {
 
   lifecycle {
     create_before_destroy = true
-    ignore_changes        = [load_balancers, target_group_arns, tag]
+    ignore_changes        = [load_balancers, target_group_arns]
   }
 
   instance_refresh {
@@ -99,8 +116,9 @@ resource "aws_autoscaling_group" "this" {
   }
 
   tag {
-    key                 = "Name"
-    value               = lookup(var.scale_group_settings, "name", "${var.system_role}-kasm-autoscale")
+    key = "Name"
+    ## The group's name without its -asg suffix, so the instances are named by role
+    value               = trimsuffix(lookup(var.scale_group_settings, "name", "${var.system_role}-kasm-autoscale"), "-asg")
     propagate_at_launch = true
   }
   tag {

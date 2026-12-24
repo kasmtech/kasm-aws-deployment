@@ -3,6 +3,12 @@ variable "ami_id" {
   type        = string
 }
 
+variable "attach_block_device" {
+  description = "Attach block_device_id as the data volume"
+  type        = bool
+  default     = true
+}
+
 variable "block_device_id" {
   description = "A list of of EBS block device IDs"
   type        = string
@@ -23,6 +29,11 @@ variable "is_public" {
   description = "Whether or not to attach a public IP to the instance"
   type        = bool
   default     = false
+}
+
+variable "kasm_role" {
+  description = "Value of the instance's kasm_role tag"
+  type        = string
 }
 
 variable "metadata" {
@@ -82,6 +93,6 @@ variable "subnet_id" {
 }
 
 variable "user_data" {
-  description = "AWS Instance Base64 encoded User Data startup script"
+  description = "Base64-encoded user data startup script (may be gzip-compressed)"
   type        = string
 }

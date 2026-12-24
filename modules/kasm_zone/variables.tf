@@ -60,6 +60,12 @@ variable "webapp_instance_type" {
   type        = string
 }
 
+variable "webapp_volume_size" {
+  description = "Root volume size of the webapp instances in GBs"
+  type        = number
+  default     = 80
+}
+
 variable "webapp_name" {
   description = "The webapp launch template name"
   type        = string
@@ -119,6 +125,12 @@ variable "cpx_instance_type" {
   description = "The instance type to use for the cpx instances"
   type        = string
   default     = null
+}
+
+variable "cpx_volume_size" {
+  description = "Root volume size of the CPX instances in GBs"
+  type        = number
+  default     = 80
 }
 
 variable "cpx_name" {
@@ -183,6 +195,12 @@ variable "proxy_instance_type" {
   description = "The instance type to use for the proxy instances"
   type        = string
   default     = null
+}
+
+variable "proxy_volume_size" {
+  description = "Root volume size of the proxy instances in GBs"
+  type        = number
+  default     = 80
 }
 
 variable "proxy_name" {

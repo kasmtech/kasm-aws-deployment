@@ -69,6 +69,8 @@ module "webapp" {
   ami_id                = var.webapp_ami_id
   instance_profile_name = var.webapp_instance_profile_name
   instance_type         = var.webapp_instance_type
+  kasm_role             = "app"
+  root_device           = [{ hdd_size = var.webapp_volume_size }]
   name                  = var.webapp_name
   scale_group_settings  = var.webapp_scale_group_settings
   security_group_ids    = var.webapp_security_group_ids
@@ -95,6 +97,8 @@ module "cpx" {
   ami_id                = var.cpx_ami_id
   instance_profile_name = var.cpx_instance_profile_name
   instance_type         = var.cpx_instance_type
+  kasm_role             = "guac"
+  root_device           = [{ hdd_size = var.cpx_volume_size }]
   name                  = var.cpx_name
   scale_group_settings  = var.cpx_scale_group_settings
   security_group_ids    = var.cpx_security_group_ids
@@ -115,6 +119,8 @@ module "proxy" {
   ami_id                = var.proxy_ami_id
   instance_profile_name = var.proxy_instance_profile_name
   instance_type         = var.proxy_instance_type
+  kasm_role             = "proxy"
+  root_device           = [{ hdd_size = var.proxy_volume_size }]
   name                  = var.proxy_name
   scale_group_settings  = var.proxy_scale_group_settings
   security_group_ids    = var.proxy_security_group_ids
@@ -164,5 +170,6 @@ resource "aws_route53_record" "public_lb" {
     evaluate_target_health = true
   }
 
-  provider = aws.route53
+  ## The public zone is created with the DNS provider, which may be another account
+  provider = aws.public_dns
 }

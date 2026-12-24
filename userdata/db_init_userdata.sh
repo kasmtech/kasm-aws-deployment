@@ -23,8 +23,11 @@
 #   DB_NAME                - initial database name (var.rds_database_name)
 #   IMAGE_TYPE             - AMI family ("ubuntu" or "al2")
 #   KASM_DOWNLOAD_URL      - Kasm installer tarball URL
-#   PRESEED_S3_BUCKET      - bucket holding default_properties.yaml
-#   PRESEED_S3_KEY         - object key for default_properties.yaml ("" to skip)
+#   PRESEED_S3_BUCKET      - bucket holding the DB preseed overrides and merge script
+#   PRESEED_S3_KEY         - object key of the DB preseed overrides YAML ("" to skip)
+#   PRESEED_SHA256         - SHA-256 of the overrides YAML, verified after download
+#   MERGE_SCRIPT_S3_KEY    - object key of merge_preseed.py
+#   MERGE_SCRIPT_SHA256    - SHA-256 of merge_preseed.py, verified after download
 #   RDS_MASTER_USER        - non-sensitive master username (var.rds_master_username)
 #   SM_SYSTEM_CRED_ID      - SM secret name with {database, service, manager} payload
 #   SM_USER_CRED_ID        - SM secret name with {username, password} for kasm user
@@ -84,7 +87,8 @@ if [[ "${IMAGE_TYPE}" =~ "ubuntu" ]]; then
     iputils-ping \
     jq \
     netcat-openbsd \
-    postgresql-client
+    postgresql-client \
+    python3-yaml
 
   ## AWS CLI v2 via snap. Snap is preinstalled on Ubuntu cloud images and
   ## is already in use by the SSM Agent on 24.04.
@@ -99,7 +103,8 @@ elif [[ "${IMAGE_TYPE}" =~ "al2" ]]; then
     iputils-ping \
     jq \
     nmap-ncat \
-    postgresql15
+    postgresql15 \
+    python3-pyyaml
 fi
 
 ##############################################################################
@@ -123,6 +128,10 @@ ADMIN_CREDS=$(aws secretsmanager get-secret-value \
 KASM_DB_PASS=$(echo "$SYSTEM_CREDS" | jq -r .database)
 KASM_SERVICE_TOKEN=$(echo "$SYSTEM_CREDS" | jq -r .service)
 KASM_MANAGER_TOKEN=$(echo "$SYSTEM_CREDS" | jq -r .manager)
+## Kasm 1.20+: db_init creates the kasm_otel_monitor role with this password (absent = feature off)
+OTEL_DB_MONITOR_PASSWORD=$(echo "$SYSTEM_CREDS" | jq -r '.otel_db_monitor // empty')
+OTEL_ARGS=()
+if [ -n "$OTEL_DB_MONITOR_PASSWORD" ]; then OTEL_ARGS+=(--otel-db-monitor-password "$OTEL_DB_MONITOR_PASSWORD"); fi
 KASM_USER_PASS=$(echo "$USER_CREDS" | jq -r .password)
 KASM_ADMIN_PASS=$(echo "$ADMIN_CREDS" | jq -r .password)
 
@@ -212,15 +221,19 @@ elif [[ "$SENTINEL_PRESENT" == "t" && "$FORCE_INIT" == "false" ]]; then
 fi
 
 ##############################################################################
-## Fetch the rendered preseed YAML (custom default_properties.yaml).
+## Fetch the DB preseed overrides and merge_preseed.py, and verify both against
+## what Terraform rendered before anything from the bucket is run.
 ## Stored under /opt to avoid /tmp noexec mounts on some AMIs.
 ##############################################################################
 INSTALL_DIR=/opt/kasm-init
 mkdir -p "$INSTALL_DIR"
 
 if [ -n "${PRESEED_S3_KEY}" ]; then
-  echo "[$(date -Iseconds)] downloading preseed YAML from s3://${PRESEED_S3_BUCKET}/${PRESEED_S3_KEY}"
-  aws s3 cp "s3://${PRESEED_S3_BUCKET}/${PRESEED_S3_KEY}" "$INSTALL_DIR/default_properties.yaml"
+  echo "[$(date -Iseconds)] downloading DB preseed overrides from s3://${PRESEED_S3_BUCKET}/${PRESEED_S3_KEY}"
+  aws s3 cp "s3://${PRESEED_S3_BUCKET}/${PRESEED_S3_KEY}" "$INSTALL_DIR/default_properties-overrides.yaml"
+  aws s3 cp "s3://${PRESEED_S3_BUCKET}/${MERGE_SCRIPT_S3_KEY}" "$INSTALL_DIR/merge_preseed.py"
+  echo "${PRESEED_SHA256}  $INSTALL_DIR/default_properties-overrides.yaml" | sha256sum -c -
+  echo "${MERGE_SCRIPT_SHA256}  $INSTALL_DIR/merge_preseed.py" | sha256sum -c -
 fi
 
 ##############################################################################
@@ -235,9 +248,13 @@ tar xf kasm_*.tar.gz
 ## of umask weirdness on cloud-init's working dir.
 find kasm_release/bin -type f -exec chmod +x {} +
 
-## If we pulled a custom preseed YAML, drop it where the installer expects it.
-if [ -n "${PRESEED_S3_KEY}" ] && [ -f "$INSTALL_DIR/default_properties.yaml" ]; then
-  cp "$INSTALL_DIR/default_properties.yaml" "$INSTALL_DIR/kasm_release/conf/database/seed_data/default_properties.yaml"
+## Merge the overrides over the seed shipped in the release, so the seed always
+## matches the installed version. The installer seeds the database from this file.
+if [ -n "${PRESEED_S3_KEY}" ]; then
+  SEED_FILE="$INSTALL_DIR/kasm_release/conf/database/seed_data/default_properties.yaml"
+  python3 "$INSTALL_DIR/merge_preseed.py" "$SEED_FILE" "$INSTALL_DIR/default_properties-overrides.yaml" "$SEED_FILE.merged"
+  mv "$SEED_FILE.merged" "$SEED_FILE"
+  echo "[$(date -Iseconds)] applied the DB preseed overrides to $SEED_FILE"
 fi
 
 ##############################################################################
@@ -441,6 +458,7 @@ bash kasm_release/install.sh \
   -P "$KASM_ADMIN_PASS" \
   -M "$KASM_MANAGER_TOKEN" \
   -k "$KASM_SERVICE_TOKEN" \
+  "$${OTEL_ARGS[@]}" \
   < <(yes)
 
 ##############################################################################

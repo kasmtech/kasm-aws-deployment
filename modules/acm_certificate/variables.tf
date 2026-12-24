@@ -14,3 +14,8 @@ variable "zone_id" {
   type        = string
 }
 
+variable "key_algorithm" {
+  description = "Key algorithm of the certificate ACM issues"
+  type        = string
+  default     = "EC_secp384r1"
+}

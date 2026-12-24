@@ -305,6 +305,12 @@ module "vpc" {
   vpc_name           = local.vpc_name
   vpc_cidr           = local.vpc_cidr[each.key]
 
+  enable_flow_log                                 = var.enable_vpc_flow_logs
+  create_flow_log_cloudwatch_log_group            = var.enable_vpc_flow_logs
+  create_flow_log_cloudwatch_iam_role             = var.enable_vpc_flow_logs
+  flow_log_cloudwatch_log_group_name_suffix       = local.vpc_name
+  flow_log_cloudwatch_log_group_retention_in_days = var.vpc_flow_log_retention_in_days
+
   providers = {
     aws = aws.regions[each.key]
   }

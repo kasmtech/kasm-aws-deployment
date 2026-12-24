@@ -19,6 +19,11 @@ variable "instance_type" {
   type        = string
 }
 
+variable "kasm_role" {
+  description = "Value of the kasm_role tag on the group's instances"
+  type        = string
+}
+
 variable "metadata" {
   description = "Instance metadata options. Default values configure strict IMDSv2 for security."
   type = object({

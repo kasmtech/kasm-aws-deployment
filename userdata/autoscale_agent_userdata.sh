@@ -43,6 +43,12 @@ ADDITIONAL_INSTALL_ARGS='${ADDITIONAL_AGENT_INSTALL_ARGS}'
 NFS_ENABLED='${NFS_ENABLED}'
 NFS_URL='${NFS_URL}'
 NFS_PROFILE_PATH='${NFS_PROFILE_PATH}'
+SM_REGION='${SM_REGION}'
+SM_SYSTEM_CRED_ID='${SM_SYSTEM_CRED_ID}'
+
+# Kasm 1.20+ observability; all empty when disabled
+OTEL_ENABLED='${OTEL_ENABLED}'
+OTEL_COLLECTOR_HOSTNAME='${OTEL_COLLECTOR_HOSTNAME}'
 
 # Kasm runtime placeholders — substituted by Kasm at agent-launch time, not by Tofu.
 # Tofu passes these single-brace tokens through unchanged.
@@ -166,6 +172,27 @@ if pgrep apt > /dev/null; then
 fi
 
 ##############################################################################
+# Credentials, read from Secrets Manager with the instance role
+##############################################################################
+# Retries cover IAM propagation on first boot
+sm_get() {{
+    local attempt
+    for attempt in 1 2 3 4 5; do
+        if aws secretsmanager get-secret-value --region "$${{SM_REGION}}" --secret-id "$1" --query SecretString --output text; then
+            return 0
+        fi
+        echo "Attempt $${{attempt}}/5 to read $${{1}} failed; retrying in $((attempt * 10)) seconds..." >&2
+        sleep $((attempt * 10))
+    done
+    echo "ERROR: could not read $${{1}} from Secrets Manager" >&2
+    return 1
+}}
+
+SYSTEM_CREDS="$(sm_get "$${{SM_SYSTEM_CRED_ID}}")"
+OTEL_TOKEN="$(jq -r '.otel_token // empty' <<< "$${{SYSTEM_CREDS}}")"
+unset SYSTEM_CREDS
+
+##############################################################################
 # Kasm install prep
 ##############################################################################
 SCRIPT_PATH=$(mktemp -d)
@@ -250,8 +277,8 @@ if [[ "$${{INSTALL_SYSBOX,,}}" == "true" ]]; then
     echo "Installing sysbox"
     mv /etc/docker/daemon.json /etc/docker/daemon.json.old
     SYSBOX_VERSION=$(curl -s https://api.github.com/repos/nestybox/sysbox/releases/latest | awk '/tag_name/{{print $4;exit}}' FS='[""]')
-    wget -q "https://downloads.nestybox.com/sysbox/releases/$${{SYSBOX_VERSION}}/sysbox-ce_$${{SYSBOX_VERSION#v}}-0.linux_amd64.deb"
-    apt-get install "./sysbox-ce_$${{SYSBOX_VERSION#v}}-0.linux_amd64.deb" -y
+    wget -q "https://downloads.nestybox.com/sysbox/releases/$${{SYSBOX_VERSION}}/sysbox-ce_$${{SYSBOX_VERSION#v}}-0.linux_$(dpkg --print-architecture).deb"
+    apt-get install "./sysbox-ce_$${{SYSBOX_VERSION#v}}-0.linux_$(dpkg --print-architecture).deb" -y
     echo -e "$${{OK}}Installed Sysbox version $${{SYSBOX_VERSION}}$${{NC}}"
 
     sed -i 's|^ExecStart=/usr/bin/sysbox-mgr$|ExecStart=/usr/bin/sysbox-mgr --data-root /var/lib/docker/sysbox|' /lib/systemd/system/sysbox-mgr.service
@@ -278,7 +305,7 @@ modprobe binder_linux devices="binder,hwbinder,vndbinder" || true
 if [[ "$${{GPU_ENABLED,,}}" == "true" ]]; then
     echo "Installing GPU utilities"
     # shellcheck source=/dev/null
-    wget "https://developer.download.nvidia.com/compute/cuda/repos/$(source /etc/os-release; echo "$${{ID}}$${{VERSION_ID}}" | tr -d '.')/x86_64/cuda-keyring_1.1-1_all.deb"
+    wget "https://developer.download.nvidia.com/compute/cuda/repos/$(source /etc/os-release; echo "$${{ID}}$${{VERSION_ID}}" | tr -d '.')/$(uname -m | sed 's/aarch64/arm64/')/cuda-keyring_1.1-1_all.deb"
     dpkg -i cuda-keyring_1.1-1_all.deb
     curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
     curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
@@ -315,6 +342,12 @@ while ! curl -k "https://$${{MANAGER_ADDRESS}}/api/__healthcheck" 2>/dev/null | 
     sleep 5
 done
 
+# Kasm 1.20+: the agent's OTel collector forwards to the webapps' central collector (TCP 4317)
+OTEL_ARGS=()
+if [[ "$${{OTEL_ENABLED,,}}" = 'true' ]]; then
+    OTEL_ARGS+=("--otel-token" "$${{OTEL_TOKEN}}" "--otel-collector-hostname" "$${{OTEL_COLLECTOR_HOSTNAME}}")
+fi
+
 bash "$${{KASM_DOWNLOAD_FOLDER}}/kasm_release/install.sh" \
     -S "$${{ROLE}}" -e \
     -p "$${{CONNECT_IP}}" \
@@ -322,6 +355,7 @@ bash "$${{KASM_DOWNLOAD_FOLDER}}/kasm_release/install.sh" \
     -m "$${{MANAGER_ADDRESS}}" \
     -i "$${{SERVER_ID}}" \
     -r "$${{PROVIDER_NAME}}" \
+    "$${{OTEL_ARGS[@]}}" \
     "$${{ADDITIONAL_INSTALL_ARGS}}"
 
 ##############################################################################

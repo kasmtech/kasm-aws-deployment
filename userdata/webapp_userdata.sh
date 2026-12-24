@@ -17,8 +17,19 @@ KASM_DOWNLOAD_URL='${KASM_DOWNLOAD_URL}'
 KASM_STIG_OVERRIDE='${KASM_STIG_OVERRIDE}'
 ADDITIONAL_INSTALL_ARGS='${ADDITIONAL_WEBAPP_INSTALL_ARGS}'
 DB_IP='${DB_ADDRESS}'
-DB_PASS='${KASM_DB_PASS}'
+SM_REGION='${SM_REGION}'
+SM_SYSTEM_CRED_ID='${SM_SYSTEM_CRED_ID}'
 ZONE_NAME='${KASM_ZONE_NAME}'
+
+# Kasm 1.20+ observability. OTEL_ENABLED wires the collectors; CLICKHOUSE_ENABLED adds the
+# dedicated ClickHouse store. All empty when disabled; the credentials come from Secrets Manager.
+OTEL_ENABLED='${OTEL_ENABLED}'
+OTEL_FORWARD_ENDPOINT='${OTEL_FORWARD_ENDPOINT}' # "local" = an OTLP/HTTP receiver on this node, a URL, or empty
+CLICKHOUSE_ENABLED='${CLICKHOUSE_ENABLED}'
+CLICKHOUSE_ADDRESS='${CLICKHOUSE_ADDRESS}'
+CLICKHOUSE_USER='${CLICKHOUSE_USER}'
+CLICKHOUSE_READER_USER='${CLICKHOUSE_READER_USER}'
+CLICKHOUSE_DATABASE='${CLICKHOUSE_DATABASE}'
 
 ##############################################################################
 # Static constants
@@ -26,6 +37,10 @@ ZONE_NAME='${KASM_ZONE_NAME}'
 KASM_DOWNLOAD_FOLDER="/opt/kasm/scripts"
 KASM_DEPLOYMENT_DIR="/opt/kasm/.kasm_deployment"
 SWAP_SIZE_GB="8"
+PRIVATE_IP=$(hostname -I | cut -d' ' -f1)
+KASM_COMPOSE_FILE="/opt/kasm/current/docker/docker-compose.yaml"
+OTEL_COLLECTOR_CONFIG="/opt/kasm/current/conf/otel/otel-collector-config.yaml"
+LOCAL_OTLP_PORT="4318"
 INSTALL_PACKAGES="iputils-ping dnsutils netcat-openbsd htop cron vim kmod"
 
 CMD='\e[0;34m'
@@ -145,6 +160,32 @@ if pgrep apt > /dev/null; then
 fi
 
 ##############################################################################
+# Credentials, read from Secrets Manager with the instance role
+##############################################################################
+# Retries cover IAM propagation on first boot
+sm_get() {
+    local attempt
+    for attempt in 1 2 3 4 5; do
+        if aws secretsmanager get-secret-value --region "$${SM_REGION}" --secret-id "$1" --query SecretString --output text; then
+            return 0
+        fi
+        echo "Attempt $${attempt}/5 to read $${1} failed; retrying in $((attempt * 10)) seconds..." >&2
+        sleep $((attempt * 10))
+    done
+    echo "ERROR: could not read $${1} from Secrets Manager" >&2
+    return 1
+}
+
+SYSTEM_CREDS="$(sm_get "$${SM_SYSTEM_CRED_ID}")"
+DB_PASS="$(jq -r .database <<< "$${SYSTEM_CREDS}")"
+OTEL_TOKEN="$(jq -r '.otel_token // empty' <<< "$${SYSTEM_CREDS}")"
+OTEL_DB_MONITOR_PASSWORD="$(jq -r '.otel_db_monitor // empty' <<< "$${SYSTEM_CREDS}")"
+OTEL_FORWARD_TOKEN="$(jq -r '.otel_forward_token // empty' <<< "$${SYSTEM_CREDS}")"
+CLICKHOUSE_PASSWORD="$(jq -r '.clickhouse // empty' <<< "$${SYSTEM_CREDS}")"
+CLICKHOUSE_READER_PASSWORD="$(jq -r '.clickhouse_reader // empty' <<< "$${SYSTEM_CREDS}")"
+unset SYSTEM_CREDS
+
+##############################################################################
 # Kasm install prep
 ##############################################################################
 SCRIPT_PATH=$(mktemp -d)
@@ -211,12 +252,89 @@ while ! nc -w 1 -z "$${DB_IP}" 5432; do
     sleep 5
 done
 
+### Test ClickHouse Connectivity (bounded: the collector retries on its own, and the Kasm
+### UI degrades to empty reports, so an unreachable ClickHouse must not block the webapp)
+if [[ "$${OTEL_ENABLED,,}" = 'true' ]] && [[ "$${CLICKHOUSE_ENABLED,,}" = 'true' ]]; then
+    CLICKHOUSE_WAIT_SECONDS=0
+    while ! nc -w 1 -z "$${CLICKHOUSE_ADDRESS}" 8443; do
+        if [ "$${CLICKHOUSE_WAIT_SECONDS}" -ge 900 ]; then
+            echo "WARNING: ClickHouse at $${CLICKHOUSE_ADDRESS}:8443 not reachable after 15 minutes; continuing without waiting" >&2
+            break
+        fi
+        echo "Waiting for ClickHouse connection to $${CLICKHOUSE_ADDRESS}..."
+        sleep 5
+        CLICKHOUSE_WAIT_SECONDS=$((CLICKHOUSE_WAIT_SECONDS + 5))
+    done
+fi
+
+# Kasm 1.20+: the app role runs the deployment's central OTel collector. It never bundles
+# ClickHouse: it is either pointed at the dedicated ClickHouse node (TLS native 9440 for
+# collector writes, HTTPS 8443 for Kasm UI reads; skip_verify because the node's certificate
+# is self-signed and no CA is shared) or told --no-clickhouse. Without one of the two a 1.20
+# install.sh stops at an interactive ClickHouse prompt. In both cases all telemetry is also
+# forwarded over OTLP/HTTP to OTEL_FORWARD_URL when one is set.
+OTEL_ARGS=()
+OTEL_FORWARD_URL=""
+if [[ "$${OTEL_ENABLED,,}" = 'true' ]]; then
+    OTEL_ARGS+=("--otel-token" "$${OTEL_TOKEN}")
+    OTEL_ARGS+=("--otel-db-monitor-password" "$${OTEL_DB_MONITOR_PASSWORD}")
+    if [[ "$${CLICKHOUSE_ENABLED,,}" = 'true' ]]; then
+        OTEL_ARGS+=("--clickhouse-endpoint" "tcp://$${CLICKHOUSE_ADDRESS}:9440?secure=true&skip_verify=true")
+        OTEL_ARGS+=("--clickhouse-http-endpoint" "https://$${CLICKHOUSE_ADDRESS}:8443")
+        OTEL_ARGS+=("--clickhouse-username" "$${CLICKHOUSE_USER}" "--clickhouse-password" "$${CLICKHOUSE_PASSWORD}")
+        OTEL_ARGS+=("--clickhouse-reader-username" "$${CLICKHOUSE_READER_USER}" "--clickhouse-reader-password" "$${CLICKHOUSE_READER_PASSWORD}")
+        OTEL_ARGS+=("--clickhouse-database" "$${CLICKHOUSE_DATABASE}")
+    else
+        OTEL_ARGS+=("--no-clickhouse")
+    fi
+    case "$${OTEL_FORWARD_ENDPOINT}" in
+        "") ;;
+        local) OTEL_FORWARD_URL="http://$${PRIVATE_IP}:$${LOCAL_OTLP_PORT}" ;;
+        *) OTEL_FORWARD_URL="$${OTEL_FORWARD_ENDPOINT}" ;;
+    esac
+    if [ -n "$${OTEL_FORWARD_URL}" ]; then
+        OTEL_ARGS+=("--otel-forward-endpoint" "$${OTEL_FORWARD_URL}")
+        if [ -n "$${OTEL_FORWARD_TOKEN}" ]; then OTEL_ARGS+=("--otel-forward-token" "$${OTEL_FORWARD_TOKEN}"); fi
+    fi
+fi
+
 bash "$${KASM_DOWNLOAD_FOLDER}/kasm_release/install.sh" \
     -S "$${ROLE}" -e -H \
     -z "$${ZONE_NAME}" \
     -q "$${DB_IP}" \
     -Q "$${DB_PASS}" \
+    "$${OTEL_ARGS[@]}" \
     "$${ADDITIONAL_INSTALL_ARGS}"
+
+# Kasm 1.20+ post-install fixups install.sh does not cover. Both edit rendered config, so
+# Kasm is restarted once afterwards.
+if [[ "$${OTEL_ENABLED,,}" = 'true' ]]; then
+    YQ_BIN="/opt/kasm/bin/utils/yq_$(uname -m)"
+    RESTART_KASM='false'
+
+    if [[ "$${CLICKHOUSE_ENABLED,,}" = 'true' ]]; then
+        # kasm_api verifies the ClickHouse HTTPS certificate by default (KASM_CLICKHOUSE_VERIFY=true),
+        # but the dedicated node presents Kasm's self-signed certificate and no CA is distributed,
+        # so the Diagnostics pages would show empty telemetry. Skip verification, the same
+        # encrypt-only posture install.sh applies to the collector's write path; trusting the node
+        # certificate via KASM_CLICKHOUSE_CA_CERT instead is the follow-up.
+        "$${YQ_BIN}" -i '.services.kasm_api.environment.KASM_CLICKHOUSE_VERIFY = "false"' "$${KASM_COMPOSE_FILE}"
+        RESTART_KASM='true'
+    elif [ -n "$${OTEL_FORWARD_URL}" ]; then
+        # install.sh applies --no-clickhouse after --otel-forward-endpoint and rewrites every pipeline
+        # to the debug exporter, silently dropping the forward exporter it just added. Point the
+        # pipelines back at the forward exporter so telemetry reaches its destination.
+        for PIPELINE in logs traces metrics metrics/postgresql; do
+            "$${YQ_BIN}" -i ".service.pipelines[\"$${PIPELINE}\"].exporters = [\"otlphttp/external\"]" "$${OTEL_COLLECTOR_CONFIG}"
+        done
+        RESTART_KASM='true'
+    fi
+
+    if [[ "$${RESTART_KASM}" = 'true' ]]; then
+        /opt/kasm/bin/stop
+        /opt/kasm/bin/start
+    fi
+fi
 
 ##############################################################################
 # Firstboot hardening

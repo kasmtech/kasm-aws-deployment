@@ -47,3 +47,8 @@ output "webapp_private_tg_arn" {
   description = "ARN of the zone's owned private webapp target group (named '<zone_key>-webapp-priv-tg')."
   value       = aws_lb_target_group.webapp_private.arn
 }
+
+output "public_lb_record_fqdn" {
+  description = "FQDN of the zone's public DNS record; null when the zone has none"
+  value       = try(aws_route53_record.public_lb[0].fqdn, null)
+}

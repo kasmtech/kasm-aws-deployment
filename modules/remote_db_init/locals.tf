@@ -11,10 +11,6 @@ locals {
   sm_user_id   = "${var.standard_customer_name}/user-credential"
   sm_admin_id  = "${var.standard_customer_name}/admin-credential"
 
-  ## S3 path the init job pulls the rendered default_properties.yaml from.
-  ## Empty when generate_db_preseed = false (installer falls back to its default seed).
-  preseed_s3_key = var.generate_db_preseed ? "aws/${var.standard_customer_name}/${var.kasm_version}-default_properties.yaml" : ""
-
   ## S3 prefix (same bucket as the preseed) where upgrade mode drops the
   ## pre-upgrade pg_dump before install.sh wipes the schema.
   upgrade_backup_s3_prefix = "aws/${var.standard_customer_name}/upgrades"
@@ -49,8 +45,11 @@ locals {
       IMAGE_TYPE               = var.image_type
       KASM_DOWNLOAD_URL        = var.kasm_download_url
       KASM_VERSION             = var.kasm_version
+      MERGE_SCRIPT_S3_KEY      = var.preseed_merge_script_key
+      MERGE_SCRIPT_SHA256      = var.preseed_merge_script_sha256
       PRESEED_S3_BUCKET        = var.db_backup_bucket_name
-      PRESEED_S3_KEY           = local.preseed_s3_key
+      PRESEED_S3_KEY           = var.preseed_overrides_key
+      PRESEED_SHA256           = var.preseed_overrides_sha256
       RDS_MASTER_USER          = var.rds_master_username
       SM_SYSTEM_CRED_ID        = local.sm_system_id
       SM_USER_CRED_ID          = local.sm_user_id

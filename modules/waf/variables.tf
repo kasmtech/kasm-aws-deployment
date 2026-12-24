@@ -4,7 +4,7 @@ variable "load_balancer_arns" {
 }
 
 variable "admin_bypass_ips" {
-  description = "Rule to allow designated IP addressess to bypass the WAF for administrative functions"
+  description = "Source CIDRs that skip the managed rule groups, the admin-path restriction and maintenance mode"
   type        = list(string)
 }
 
@@ -64,7 +64,7 @@ variable "enable_sampled_requests" {
 
 ## Enable Cloudwatch logging
 variable "enable_cloudwatch" {
-  description = "Use to enable cloudwatch logging in the WAF account. Useful for long-term WAF monitoring of application usage and abuse."
+  description = "Publish CloudWatch metrics for the web ACL and its rules"
   type        = bool
   default     = false
 }
@@ -73,12 +73,6 @@ variable "log_to_s3" {
   description = "Use to enable WAF logging to an S3 bucket. NOTE: Bucket hane MUST begin with aws-waf-logs- or this will fail."
   type        = bool
   default     = false
-}
-
-variable "cloudwatch_log_group_name" {
-  description = "The name of the Cloudwatch log group to use for creating dashboards and monitoring WAF logs"
-  type        = string
-  default     = "kasm-waf-log-group"
 }
 
 # AWS Managed Rule Sets with default settings
@@ -99,19 +93,19 @@ variable "aws_managed_rule_sets_with_defaults" {
     priority  = 1
     }, {
     name      = "AWS-AWSManagedRulesKnownBadInputsRuleSet"
-    rule_name = "AWSManagedRulesLinuxRuleSet"
+    rule_name = "AWSManagedRulesKnownBadInputsRuleSet"
     priority  = 2
     }, {
     name      = "AWS-AWSManagedRulesCommonRuleSet"
-    rule_name = "AWSManagedRulesLinuxRuleSet"
+    rule_name = "AWSManagedRulesCommonRuleSet"
     priority  = 3
     }, {
     name      = "AWS-AWSManagedRulesAdminProtectionRuleSet"
-    rule_name = "AWSManagedRulesLinuxRuleSet"
+    rule_name = "AWSManagedRulesAdminProtectionRuleSet"
     priority  = 4
     }, {
     name      = "AWS-AWSManagedRulesSQLiRuleSet"
-    rule_name = "AWSManagedRulesLinuxRuleSet"
+    rule_name = "AWSManagedRulesSQLiRuleSet"
     priority  = 5
     }
   ]
@@ -198,4 +192,95 @@ variable "aws_managed_rule_bots" {
       inspection_level = "COMMON"
     }
   }
+}
+
+## Kasm rules
+variable "detect_only" {
+  description = "Count matches of the managed rule groups instead of blocking"
+  type        = bool
+  default     = false
+}
+
+variable "maintenance_mode" {
+  description = "Send everyone off the bypass list to maintenance_url"
+  type        = bool
+  default     = false
+}
+
+variable "maintenance_url" {
+  description = "Where maintenance mode sends users"
+  type        = string
+  default     = ""
+}
+
+variable "restrict_admin_access" {
+  description = "Answer 401 on paths containing admin or public to everyone off the bypass list"
+  type        = bool
+  default     = false
+}
+
+variable "enable_rate_limiting" {
+  description = "Rate limit logins and API requests per source address"
+  type        = bool
+  default     = false
+}
+
+variable "auth_rate_limit" {
+  description = "Requests per minute to /api/authenticate allowed from one address"
+  type        = number
+  default     = 30
+}
+
+variable "api_rate_limit" {
+  description = "Requests per minute to the API paths allowed from one address"
+  type        = number
+  default     = 1000
+}
+
+variable "rate_limit_response_message" {
+  description = "Message returned with HTTP 429 when the login rate limit is hit"
+  type        = string
+  default     = "Too many requests, please try again later."
+}
+
+variable "rate_limit_retry_after_seconds" {
+  description = "Retry-After value returned with HTTP 429"
+  type        = number
+  default     = 20
+}
+
+variable "enable_logging" {
+  description = "Send the web ACL's request logs to a CloudWatch log group"
+  type        = bool
+  default     = false
+}
+
+variable "log_retention_days" {
+  description = "Days to keep the web ACL's request logs"
+  type        = number
+  default     = 30
+}
+
+variable "ip_block_lists" {
+  description = "IPv4 CIDRs to block, grouped under any names"
+  type        = map(list(string))
+  default     = {}
+}
+
+variable "global_ip_block_list_name" {
+  description = "Name of an existing IPv4 IP set in this region whose sources are denied ahead of every other rule; null adds no such rule"
+  type        = string
+  default     = null
+}
+
+variable "global_ip_allow_list_name" {
+  description = "Name of an existing IPv4 IP set in this region whose sources skip the operator block lists, admin paths and maintenance mode; null exempts nobody"
+  type        = string
+  default     = null
+}
+
+variable "extra_rule_group_arns" {
+  description = "Rule groups to add to the web ACL: name => ARN, evaluated in name order"
+  type        = map(string)
+  default     = {}
 }

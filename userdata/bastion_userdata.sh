@@ -14,8 +14,9 @@ KASM_VERSION='${KASM_VERSION}'
 CUSTOMER_NAME='${CUSTOMER_NAME}'
 CUSTOMER_ENV='${CUSTOMER_ENV}'
 IMAGE_TYPE='${IMAGE_TYPE}'
-MANAGEMENT_SSH_PRIVATE_KEY='${MANAGEMENT_SSH_PRIVATE_KEY}'
-AGENT_SSH_PRIVATE_KEY='${AGENT_SSH_PRIVATE_KEY}'
+MGMT_SSH_KEY_NAME='${MGMT_SSH_KEY_NAME}'
+SM_REGION='${SM_REGION}'
+SM_SSH_KEYS_ID='${SM_SSH_KEYS_ID}'
 
 ##############################################################################
 # Static constants
@@ -46,7 +47,7 @@ case "$${IMAGE_TYPE}" in
         apt-get -o DPkg::Lock::Timeout=-1 \
             -o Dpkg::Options::="--force-confdef" \
             -o Dpkg::Options::="--force-confold" \
-            install -y iputils-ping dnsutils netcat-openbsd htop iftop nmap nano cron vim
+            install -y iputils-ping dnsutils netcat-openbsd htop iftop nmap nano cron vim unzip jq
         apt-get -o DPkg::Lock::Timeout=-1 \
             -o Dpkg::Options::="--force-confdef" \
             -o Dpkg::Options::="--force-confold" \
@@ -57,14 +58,14 @@ case "$${IMAGE_TYPE}" in
         SSH_USER="ec2-user"
         SSH_GROUP="ec2-user"
         dnf update -y
-        dnf install -y --skip-broken iputils-ping bind-utils nmap-ncat htop iftop nmap
+        dnf install -y --skip-broken iputils-ping bind-utils nmap-ncat htop iftop nmap unzip jq
         ;;
     oracle | kasm_oracle)
         SSH_FOLDER="/home/opc/.ssh"
         SSH_USER="opc"
         SSH_GROUP="opc"
         dnf update -y
-        dnf install -y --skip-broken iputils-ping bind-utils nmap-ncat htop iftop nmap
+        dnf install -y --skip-broken iputils-ping bind-utils nmap-ncat htop iftop nmap unzip jq
         ;;
     *)
         echo -e "$${ERR}Unknown IMAGE_TYPE: $${IMAGE_TYPE}$${NC}"
@@ -83,12 +84,40 @@ echo "$${CUSTOMER_ENV}"    > "$${KASM_DEPLOYMENT_DIR}/deployment_domain"
 echo "$${DEPLOYMENT_DATE}" > "$${KASM_DEPLOYMENT_DIR}/deployment_date"
 echo "$${DEPLOYMENT_TYPE}" > "$${KASM_DEPLOYMENT_DIR}/deployment_type"
 
-# Drop SSH private keys for management + agent SSH access from this jumphost
-mkdir -p "$${SSH_FOLDER}"
-echo "$${MANAGEMENT_SSH_PRIVATE_KEY}" | base64 -d > "$${SSH_FOLDER}/id_rsa"
-chmod 600 "$${SSH_FOLDER}/id_rsa"
-echo "$${AGENT_SSH_PRIVATE_KEY}" | base64 -d > "$${SSH_FOLDER}/agent.key"
-chmod 600 "$${SSH_FOLDER}/agent.key"
-chown -R "$${SSH_USER}:$${SSH_GROUP}" "$${SSH_FOLDER}/"
+# The AWS CLI reads the SSH keys from Secrets Manager; images without it get v2
+if ! command -v aws > /dev/null 2>&1; then
+    AWSCLI_TMP=$(mktemp -d)
+    curl -so "$${AWSCLI_TMP}/awscliv2.zip" "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip"
+    unzip -q "$${AWSCLI_TMP}/awscliv2.zip" -d "$${AWSCLI_TMP}"
+    bash "$${AWSCLI_TMP}/aws/install" --update
+    rm -rf "$${AWSCLI_TMP}"
+fi
+
+# Read the SSH keys from Secrets Manager with the instance role. Retries cover IAM propagation
+# on first boot.
+sm_get() {
+    local attempt
+    for attempt in 1 2 3 4 5; do
+        if aws secretsmanager get-secret-value --region "$${SM_REGION}" --secret-id "$1" --query SecretString --output text; then
+            return 0
+        fi
+        echo "Attempt $${attempt}/5 to read $${1} failed; retrying in $((attempt * 10)) seconds..." >&2
+        sleep $((attempt * 10))
+    done
+    echo "ERROR: could not read $${1} from Secrets Manager" >&2
+    return 1
+}
+
+# The management and agent private keys go from Secrets Manager straight to disk, so they are
+# never in user data or on a command line
+SSH_KEYS="$(sm_get "$${SM_SSH_KEYS_ID}")"
+install -d -m 700 -o "$${SSH_USER}" -g "$${SSH_GROUP}" "$${SSH_FOLDER}"
+(
+    umask 077
+    jq -er --arg key "$${MGMT_SSH_KEY_NAME}" '.[$key].private_key' <<< "$${SSH_KEYS}" > "$${SSH_FOLDER}/id_rsa"
+    jq -er '.agent.private_key' <<< "$${SSH_KEYS}" > "$${SSH_FOLDER}/agent.key"
+)
+unset SSH_KEYS
+chown "$${SSH_USER}:$${SSH_GROUP}" "$${SSH_FOLDER}/id_rsa" "$${SSH_FOLDER}/agent.key"
 
 echo -e "$${OK}Bastion node bootstrap complete$${NC}"
